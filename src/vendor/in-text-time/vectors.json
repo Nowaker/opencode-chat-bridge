@@ -1,0 +1,191 @@
+[
+  {
+    "name": "returns ordered UTF-16 slices through punctuation and Markdown emphasis",
+    "text": "🕒 (2026-11-28T10:15Z), then **12:34:56.007Z**.",
+    "createdAt": 1795824000000,
+    "expected": [
+      { "start": 4, "end": 21, "instant": 1795860900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28T10:15Z" },
+      { "start": 31, "end": 44, "instant": 1795869296007, "precision": "fraction", "inferredDate": true, "original": "12:34:56.007Z" }
+    ]
+  },
+  {
+    "name": "applies the compact positive offset across the previous UTC date",
+    "text": "2026-11-28 00:05+0130.",
+    "expected": [{ "start": 0, "end": 21, "instant": 1795818900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28 00:05+0130" }]
+  },
+  {
+    "name": "applies the colon negative offset across the next UTC date",
+    "text": "2026-11-28T23:55:12-02:30!",
+    "expected": [{ "start": 0, "end": 25, "instant": 1795919112000, "precision": "second", "inferredDate": false, "original": "2026-11-28T23:55:12-02:30" }]
+  },
+  {
+    "name": "accepts a real leap day and truncates submillisecond digits",
+    "text": "2024-02-29T00:00:01.123456789Z",
+    "expected": [{ "start": 0, "end": 30, "instant": 1709164801123, "precision": "fraction", "inferredDate": false, "original": "2024-02-29T00:00:01.123456789Z" }]
+  },
+  {
+    "name": "scales a one-digit decimal to milliseconds",
+    "text": "2026-11-28T00:00:00.7Z",
+    "expected": [{ "start": 0, "end": 22, "instant": 1795824000700, "precision": "fraction", "inferredDate": false, "original": "2026-11-28T00:00:00.7Z" }]
+  },
+  {
+    "name": "uses message creation UTC date without choosing the nearest date",
+    "text": "00:05Z / 12:34:56Z",
+    "createdAt": 1795824300000,
+    "expected": [
+      { "start": 0, "end": 6, "instant": 1795824300000, "precision": "minute", "inferredDate": true, "original": "00:05Z" },
+      { "start": 9, "end": 18, "instant": 1795869296000, "precision": "second", "inferredDate": true, "original": "12:34:56Z" }
+    ]
+  },
+  {
+    "name": "uses an epoch-zero creation time",
+    "text": "00:00Z",
+    "createdAt": 0,
+    "expected": [{ "start": 0, "end": 6, "instant": 0, "precision": "minute", "inferredDate": true, "original": "00:00Z" }]
+  },
+  {
+    "name": "keeps explicit dates usable when creation time is out of range",
+    "text": "00:05Z; 2026-11-28T10:15Z",
+    "createdAt": 8640000000000001,
+    "expected": [{ "start": 8, "end": 25, "instant": 1795860900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28T10:15Z" }]
+  },
+  {
+    "name": "does not infer a date without message creation time",
+    "text": "Starts at 12:34Z or 12:34:56.007Z.",
+    "expected": []
+  },
+  {
+    "name": "time-only tokens require uppercase Z and valid clock fields",
+    "text": "12:34+0130 12:34-01:30 12:34 UTC 12:34 z 12:34z 24:00Z 01:60Z 01:00:60Z 1:05Z 12:34.5Z",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "rejects non-leap, impossible day, month zero, and day zero without bare fallback",
+    "text": "2026-02-29 12:34Z; 2026-04-31 12:34Z; 2026-00-28 12:34Z; 2026-11-00 12:34Z; 1900-02-29T12:34Z",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "rejects invalid dated clock values and numeric offset fields",
+    "text": "2026-11-28T24:00Z 2026-11-28T00:60Z 2026-11-28T00:00:60Z 2026-11-28T00:00+24:00 2026-11-28T00:00-0060 2026-11-28T00:00+01 2026-11-28T00:00+001:00",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "rejects unsupported date separators and malformed spellings without bare fallback",
+    "text": "2026/11/28 12:34Z; 2026-11-2 12:34Z; 2026-11-28  12:34Z; 2026-11-28\t12:34Z; 2026-11-28t12:34Z; 2026-11-28T 12:34Z; 2026-11-28T12:34z; 2026-11-28T12:34",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "rejects partial matches inside longer lexical tokens",
+    "text": "id_2026-11-28T10:15Z k.2026-11-28T10:15Z log-2026-11-28 10:15Z 12026-11-28 10:15Z 2026-11-28T10:15Zextra 2026-11-28T10:15Z.1 2026-11-28T10:15+01000 12:34Z:56 2026-11-28T10:15Z+0000 𐐀2026-11-28T10:15Z",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "leaves path components and URL or query timestamps alone",
+    "text": "/logs/2026-11-28T10:15Z run/12:34Z.log ../2026-11-28 10:15Z.csv C:\\logs\\2026-11-28T10:15Z https://example.test/?time=2026-11-28T10:15Z <https://example.test/#12:34Z> www.example.test/?at=12:34Z ../logs?since=12:34Z logs/today?at=12:34Z",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "treats Markdown labels as prose but protects destinations and titles",
+    "text": "[at 2026-11-28T10:15Z](https://example.test/2026-11-28T10:15Z \"2026-11-28T10:15Z\") [details](12:34Z)",
+    "createdAt": 1795824000000,
+    "expected": [{ "start": 4, "end": 21, "instant": 1795860900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28T10:15Z" }]
+  },
+  {
+    "name": "keeps a CRLF provenance sibling raw and the canonical date detectable",
+    "text": "[vibeterm_metadata]\r\nsent_at: 2026-11-28T10:15Z\r\nsent_at_local: 2026-11-28T04:15-06:00 (America/Chicago)\r\n[/vibeterm_metadata]",
+    "expected": [{ "start": 30, "end": 47, "instant": 1795860900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28T10:15Z" }]
+  },
+  {
+    "name": "protects indented, grouped, and quoted local provenance siblings in LF text",
+    "text": "  sent_at_local: 2026-11-28T04:15-06:00\n- sent_at_local: 2026-11-28T04:15-06:00\n> sent_at_local: 12:34Z\n\"sent_at_local\": \"2026-11-28T04:15-06:00\"",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "resumes after matching four-backtick fence and preserves CRLF positions",
+    "text": "````ts\r\n2026-11-28T10:15Z\r\n```\r\n12:34Z\r\n`````\r\n2026-11-28T10:15Z",
+    "createdAt": 1795824000000,
+    "expected": [{ "start": 47, "end": 64, "instant": 1795860900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28T10:15Z" }]
+  },
+  {
+    "name": "protects tilde fences in a quote and nested list, including timestamp-like info strings",
+    "text": "> - ~~~ 12:34Z\n>   2026-11-28T10:15Z\n>   ```\n>   12:34Z\n>   ~~~",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "resumes prose after an unclosed fenced quote ends",
+    "text": "> ~~~\n> 12:34Z\n12:34Z",
+    "createdAt": 1795824000000,
+    "expected": [{ "start": 15, "end": 21, "instant": 1795869240000, "precision": "minute", "inferredDate": true, "original": "12:34Z" }]
+  },
+  {
+    "name": "keeps a closed ordered-list continuation fence raw across a blank line",
+    "text": "100. checklist\n\n     ```\n     2026-11-29T05:57Z\n     ````\nOutside at 05:57Z",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 69, "end": 75, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
+  },
+  {
+    "name": "ends an unclosed list continuation fence at the first outside prose line",
+    "text": "100. checklist\n\n     ```text\n     2026-11-29T05:57Z\nOutside at 05:57Z",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 63, "end": 69, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
+  },
+  {
+    "name": "retains the list for a fence after a lazy paragraph line and a blank line",
+    "text": "100. checklist\nstill in list\n\n     ~~~\n     2026-11-29T05:57Z\n     ~~~\nOutside at 05:57Z",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 82, "end": 88, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
+  },
+  {
+    "name": "uses tab columns for a tilde fence within nested quoted lists and resumes same-item prose",
+    "text": "> - checks\n>\n>   100. list\n>\n>   \t ~~~\n>   \t 2026-11-29T05:57Z\n>   \t ~~~\n>   \t check=05:57Z",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 85, "end": 91, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
+  },
+  {
+    "name": "does not borrow an ended list's indentation to open a fence in prose",
+    "text": "100. checklist\n\nOutside.\n\n     ~~~\n     2026-11-29T05:57Z\n     ~~~\n     path/05:57Z.log",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 40, "end": 57, "instant": 1795931820000, "precision": "minute", "inferredDate": false, "original": "2026-11-29T05:57Z" }]
+  },
+  {
+    "name": "does not treat an ordered marker other than one as a list that interrupts prose",
+    "text": "Prose\n100. checklist\n\n     ~~~\n     2026-11-29T05:57Z\n     ~~~",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 36, "end": 53, "instant": 1795931820000, "precision": "minute", "inferredDate": false, "original": "2026-11-29T05:57Z" }]
+  },
+  {
+    "name": "leaves the remainder of an unclosed top-level fence raw",
+    "text": "~~~text\n2026-11-28T10:15Z\n```\n12:34Z",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "matches inline code delimiters by backtick run length across a soft wrap",
+    "text": "`` 12:34Z ` 2026-11-28T10:15Z\n12:34Z ``; `12:34Z`",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "renders prose after an unmatched or escaped one-backtick opener",
+    "text": "\\` (12:34Z) `",
+    "createdAt": 1795824000000,
+    "expected": [{ "start": 4, "end": 10, "instant": 1795869240000, "precision": "minute", "inferredDate": true, "original": "12:34Z" }]
+  },
+  {
+    "name": "returns original text for pane lines and unstructured message or tool prose",
+    "text": "(2026-11-28T10:15Z); next check=12:34Z; version v1.2.3",
+    "createdAt": 1795824000000,
+    "expected": [
+      { "start": 1, "end": 18, "instant": 1795860900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28T10:15Z" },
+      { "start": 32, "end": 38, "instant": 1795869240000, "precision": "minute", "inferredDate": true, "original": "12:34Z" }
+    ]
+  }
+]
