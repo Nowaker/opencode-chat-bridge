@@ -46,6 +46,7 @@ import {
   removeDocMarkers,
 } from "../src"
 import { diagnoseEmptyResponse } from "../src/acp-response-diagnostics"
+import { presentACPResponse } from "../src/response-presentation"
 import { validateWebPromptImages, type WebPromptImage } from "../src/web-image-input"
 
 // =============================================================================
@@ -756,7 +757,8 @@ export class WebConnector extends BaseConnector<WebSession> {
       }
 
       session.outputChars += clean.length
-      this.wsSend(clientId, { type: "done" })
+      const displayText = presentACPResponse(attempt.buf, "fresh")
+      this.wsSend(clientId, displayText === attempt.buf ? { type: "done" } : { type: "done", displayText })
 
       const sec = ((Date.now() - t0) / 1000).toFixed(1)
       const toolInfo = attempt.tools > 0
