@@ -88,6 +88,16 @@ Ferrum is not a sandbox: an allowed tool or MCP server runs with the Unix permis
 
 For production chat bots, configure only trusted MCP commands, pass only required environment variables, keep credentials outside copied profiles and session stores, and prefer narrow MCP tools over enabling general shell access.
 
+## Standalone ACP response timestamps
+
+Set the top-level `responseTimeZone` in `chat-bridge.json` (for example, `"America/Chicago"`), or set `ACP_RESPONSE_TIME_ZONE` in the connector process environment. The environment variable takes precedence. Use an IANA time zone name such as `Europe/Warsaw` or `UTC`, not a numeric offset. Omit both to use the connector process's time zone; an empty override also uses that zone. An invalid value logs a warning and falls back to the process zone. The chosen zone is shared by everyone served by the connector; the bridge does not know or promise to match any receiver's time zone.
+
+On Slack, Matrix, Discord, WhatsApp, Telegram, Mattermost and web, standalone ACP replies show recognized timestamps in that zone with the UTC original or equivalent in parentheses, for example `23:57 CST (05:57Z)`. The connector uses the UTC date of the fresh send for bare `Z` times. History previews and mirror updates have no message creation date, so they keep bare times unchanged and convert explicitly dated instants. A date is shown when the converted instant falls on a different local day than the send. Tool output and relay-mode messages are not changed by this setting.
+
+Discord keeps the original text of a line if localization alone would push it past Discord's 2,000-character limit. Other lines in the reply remain localized.
+
+The web widget streams original chunks and applies the display text only when the answer is complete. Browser-local history stores and reopens the original text: the browser has no ACP presentation context when it reopens a local snapshot. Native browser selection and copy use the visible text, including any localized times shown in the live answer.
+
 ## Relay mode
 
 `RELAY_SOCKET` in a connector's environment switches it from running its own ACP agent to forwarding each authenticated message to the relay over that Unix socket (fork deviation 10). The Matrix and Slack connectors support it. In relay mode the connector starts no `opencode acp`, the container entrypoint installs no opencode, and the bridge-local commands, session picker and chat permission replies are not used: the receiving session's own approvals apply.

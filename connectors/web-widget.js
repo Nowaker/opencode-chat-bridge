@@ -1131,6 +1131,7 @@
         hideThinking()
         clearActivity()
         if (curBotEl) {
+          if (typeof d.displayText === "string") renderBotText(curBotEl, d.displayText)
           // Move bot text bubble to the bottom (after activities) so it's visible
           msgsEl.insertBefore(curBotEl, thinkingEl)
           scrollDown()

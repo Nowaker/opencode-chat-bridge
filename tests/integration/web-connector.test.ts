@@ -484,21 +484,46 @@ lines.on("line", (line) => {
     } })
   } else if (message.method === "session/new") {
     send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "mock-session" } })
+  } else if (message.method === "session/load") {
+    for (const [sessionUpdate, text] of [
+      ["user_message_chunk", "User quoted 2000-01-02T05:57Z."],
+      ["agent_message_chunk", "Check 05:57Z; dated 2000-01-02T05:57Z. Code: \u00602000-01-02T05:57Z\u0060"],
+    ]) {
+      send({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: message.params.sessionId,
+        update: { sessionUpdate, content: { type: "text", text } },
+      } })
+    }
+    send({ jsonrpc: "2.0", id: message.id, result: {} })
   } else if (message.method === "session/prompt") {
     const count = message.params.prompt.filter((part) => part.type === "image").length
-    send({ jsonrpc: "2.0", method: "session/update", params: {
-      sessionId: "mock-session",
-      update: { sessionUpdate: "agent_message_chunk", content: {
-        type: "text", text: "IMAGE_COUNT:" + count,
-      } },
-    } })
+    const chunks = message.params.prompt.some((part) => part.text === "show times")
+      ? ["Now at 05:", "57Z; then 2000-01-02T05:57Z. Code: \u006005:57Z\u0060"]
+      : ["IMAGE_COUNT:" + count]
+    for (const text of chunks) {
+      send({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "mock-session",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+      } })
+    }
     send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
   }
 })
 `)
+    const sessionStorePath = join(cwd, "test-sessions.json")
+    writeFileSync(sessionStorePath, JSON.stringify({
+      version: 1,
+      sessions: [{
+        connector: "web", threadId: "test-response-history", sessionId: "mock-history-session",
+        cwd, backendId: "web-fixture", updatedAt: "2000-01-02T00:00:00Z",
+      }],
+    }))
     return {
       botName: TEST_BOT_NAME,
-      acp: { command: "bun", args: [mockAcpPath] },
+      responseTimeZone: "Asia/Tokyo",
+      sessionStorePath,
+      sessionPicker: { enabled: true, connectors: ["web"] },
+      acp: { command: "bun", args: [mockAcpPath], backendId: "web-fixture" },
       web: { attachments: { enabled: true } },
     }
   }))
@@ -534,6 +559,58 @@ lines.on("line", (line) => {
 
     expect(response).toBe("IMAGE_COUNT:1")
     ws.close()
+  })
+
+  test("preserves raw ACP chunks and presents split timestamps only on completion", async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?clientId=test-response-times`)
+    const chunks: string[] = []
+
+    try {
+      const finalPacket = await new Promise<unknown>((resolve, reject) => {
+        ws.onerror = () => reject(new Error("WebSocket failed"))
+        ws.onmessage = (event) => {
+          const packet = JSON.parse(event.data)
+          if (packet.type === "connected") ws.send(JSON.stringify({ type: "message", text: "show times" }))
+          if (packet.type === "chunk") chunks.push(packet.text)
+          if (packet.type === "error") reject(new Error(packet.message))
+          if (packet.type === "done") resolve(packet)
+        }
+      })
+
+      expect(chunks).toEqual(["Now at 05:", "57Z; then 2000-01-02T05:57Z. Code: `05:57Z`"])
+      // 05:57Z is 14:57 on the send UTC date in Tokyo. A local date appears
+      // if the connector already crossed Tokyo midnight when it sent this.
+      expect(finalPacket).toEqual({
+        type: "done",
+        displayText: expect.stringMatching(/^Now at (?:\d{4}-\d{2}-\d{2} )?14:57 GMT\+9 \(05:57Z\); then 2000-01-02 14:57 GMT\+9 \(2000-01-02T05:57Z\)\. Code: `05:57Z`$/),
+      })
+    } finally {
+      ws.close()
+    }
+  })
+
+  test("presents only dated assistant timestamps in reloaded ACP history", async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?clientId=test-response-history`)
+
+    try {
+      const response = await new Promise<string>((resolve, reject) => {
+        ws.onerror = () => reject(new Error("WebSocket failed"))
+        ws.onmessage = (event) => {
+          const packet = JSON.parse(event.data)
+          if (packet.type === "connected") ws.send(JSON.stringify({ type: "message", text: "/r" }))
+          if (packet.type === "error") reject(new Error(packet.message))
+          if (packet.type === "response") resolve(packet.text)
+        }
+      })
+
+      expect(response).toContain("Session: mock-history-session\n")
+      expect(response).toContain("User: User quoted 2000-01-02T05:57Z.\n")
+      expect(response).toContain(
+        "Assistant: Check 05:57Z; dated 2000-01-02 14:57 GMT+9 (2000-01-02T05:57Z). Code: `2000-01-02T05:57Z`\n",
+      )
+    } finally {
+      ws.close()
+    }
   })
 })
 
