@@ -34,6 +34,7 @@ import {
   sanitizeServerPaths,
 } from "../src"
 import { getConfig } from "../src/config"
+import { presentACPResponse } from "../src/response-presentation"
 
 // =============================================================================
 // Configuration
@@ -60,7 +61,7 @@ interface ChannelSession extends BaseSession {
 // Discord Connector
 // =============================================================================
 
-class DiscordConnector extends BaseConnector<ChannelSession> {
+export class DiscordConnector extends BaseConnector<ChannelSession> {
   private client: Client | null = null
 
   constructor() {
@@ -338,7 +339,7 @@ class DiscordConnector extends BaseConnector<ChannelSession> {
         session.outputChars += cleanResponse.length
         
         // Discord has 2000 char limit, split if needed
-        await this.sendLongMessage(message, cleanResponse)
+        await this.sendLongMessage(message, cleanResponse, presentACPResponse(cleanResponse, "fresh"))
       }
       // Log elapsed time
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
@@ -387,11 +388,11 @@ class DiscordConnector extends BaseConnector<ChannelSession> {
     }
   }
 
-  private async sendLongMessage(message: Message, text: string): Promise<void> {
+  private async sendLongMessage(message: Message, source: string, presented: string): Promise<void> {
     const MAX_LENGTH = 2000
-    
-    if (text.length <= MAX_LENGTH) {
-      await message.reply(text)
+
+    if (presented.length <= MAX_LENGTH) {
+      await message.reply(presented)
       return
     }
 
@@ -402,7 +403,14 @@ class DiscordConnector extends BaseConnector<ChannelSession> {
     const chunks: string[] = []
     let current = ""
 
-    for (const line of text.split("\n")) {
+    const sourceLines = source.split("\n")
+    for (const [index, presentedLine] of presented.split("\n").entries()) {
+      const sourceLine = sourceLines[index]
+      // Keep an expanded timestamp and its UTC reference together: use the
+      // source line if presentation would make an otherwise valid line too long.
+      const line = presentedLine.length > MAX_LENGTH && sourceLine !== undefined && sourceLine.length <= MAX_LENGTH
+        ? sourceLine
+        : presentedLine
       if ((current + "\n" + line).length > MAX_LENGTH) {
         if (current) chunks.push(current)
         current = line
@@ -443,7 +451,9 @@ async function main() {
   await connector.start()
 }
 
-main().catch((err) => {
-  console.error("Fatal error:", err)
-  process.exit(1)
-})
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error("Fatal error:", err)
+    process.exit(1)
+  })
+}
