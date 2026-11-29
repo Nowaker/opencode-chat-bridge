@@ -91,6 +91,22 @@ describe("config", () => {
       expect(config.telegram.respondToImplicitTopicReplies).toBe(false)
     })
 
+    test.each([
+      { file: "America/Chicago", env: undefined, expected: "America/Chicago" },
+      { file: "America/Chicago", env: " Asia/Tokyo ", expected: "Asia/Tokyo" },
+      { file: undefined, env: "UTC", expected: "UTC" },
+      { file: "+05:00", env: undefined, expected: undefined },
+      { file: "America/Chicago", env: "Invalid/Zone", expected: undefined },
+      { file: undefined, env: undefined, expected: undefined },
+    ])("resolves the ACP response display zone ($file, $env)", ({ file, env, expected }) => {
+      const configPath = path.join(testDir, "chat-bridge.json")
+      fs.writeFileSync(configPath, JSON.stringify({ responseTimeZone: file }))
+      if (env === undefined) delete process.env.ACP_RESPONSE_TIME_ZONE
+      else process.env.ACP_RESPONSE_TIME_ZONE = env
+
+      expect(loadConfig(configPath).responseTimeZone).toBe(expected)
+    })
+
     test("migrates legacy streamTools into toolMessages", () => {
       fs.writeFileSync(
         path.join(testDir, "chat-bridge.json"),
