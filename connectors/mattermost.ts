@@ -24,6 +24,7 @@ import fs from "fs"
 import path from "path"
 import { ACPClient, type ImageContent } from "../src"
 import { getConfig } from "../src/config"
+import { presentACPResponse } from "../src/response-presentation"
 import {
   BaseConnector,
   type BaseSession,
@@ -685,7 +686,7 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
       const cleanResponse = sanitizeServerPaths(removeImageMarkers(responseBuffer))
       if (cleanResponse) {
         session.outputChars += cleanResponse.length
-        await this.sendReply(context, cleanResponse)
+        await this.sendReply(context, presentACPResponse(cleanResponse, "fresh"))
       }
 
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)

@@ -28,6 +28,7 @@ import { Boom } from "@hapi/boom"
 import * as qrcode from "qrcode-terminal"
 import { ACPClient, type ImageContent, type PermissionRequest } from "../src"
 import { getConfig } from "../src/config"
+import { presentACPResponse } from "../src/response-presentation"
 import {
   BaseConnector,
   type BaseSession,
@@ -660,7 +661,7 @@ export class WhatsAppConnector extends BaseConnector<ChatSession> {
       const cleanResponse = sanitizeServerPaths(removeDocMarkers(removeImageMarkers(responseBuffer)))
       if (cleanResponse) {
         session.outputChars += cleanResponse.length
-        await this.sendMessage(chatId, cleanResponse)
+        await this.sendMessage(chatId, presentACPResponse(cleanResponse, "fresh"))
       } else if (toolCallCount > 0) {
         await this.sendMessage(chatId, "He procesado la consulta pero no he podido generar una respuesta. Intentalo de nuevo.")
       }

@@ -211,6 +211,7 @@ export interface ChatBridgeConfig {
   rateLimitSeconds: number
   sessionStorePath: string
   defaultAgent: string | null
+  responseTimeZone?: string
   toolMessages: ToolMessagesConfig
   safeOutput: SafeOutputConfig
   permissions: PermissionsConfig
@@ -541,7 +542,27 @@ function normalizeWebAttachments(config: ChatBridgeConfig): void {
   }
 }
 
+function normalizeResponseTimeZone(config: ChatBridgeConfig): void {
+  const value: unknown = process.env.ACP_RESPONSE_TIME_ZONE ?? config.responseTimeZone
+  const zone = typeof value === "string" ? value.trim() : undefined
+  if (value !== undefined && zone !== "") {
+    // Intl also accepts fixed UTC offsets on some runtimes. This setting names a zone.
+    if (zone && /^[A-Za-z]/u.test(zone)) {
+      try {
+        new Intl.DateTimeFormat("en-US", { timeZone: zone })
+        config.responseTimeZone = zone
+        return
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error
+      }
+    }
+    console.warn("[CONFIG] Invalid ACP response time zone; using the process time zone")
+  }
+  delete config.responseTimeZone
+}
+
 function normalizeConfig(config: ChatBridgeConfig): void {
+  normalizeResponseTimeZone(config)
   normalizeToolMessages(config)
   normalizeToolSummaries(config)
   normalizeSafeOutput(config)

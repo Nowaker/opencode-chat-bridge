@@ -27,6 +27,7 @@ import path from "path"
 import { App } from "@slack/bolt"
 import { ACPClient, type PermissionRequest } from "../src"
 import { getConfig } from "../src/config"
+import { presentACPResponse } from "../src/response-presentation"
 import {
   BaseConnector,
   type BaseSession,
@@ -794,7 +795,7 @@ export class SlackConnector extends BaseConnector<ChannelSession> {
       const cleanResponse = sanitizeServerPaths(removeImageMarkers(responseBuffer))
       if (cleanResponse) {
         session.outputChars += cleanResponse.length
-        await this.sendReply(slackClient, context, cleanResponse)
+        await this.sendReply(slackClient, context, presentACPResponse(cleanResponse, "fresh"))
       }
 
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)

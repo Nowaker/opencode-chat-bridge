@@ -24,6 +24,7 @@
   },
   "sessionStorePath": "./.opencode/chat-sessions.json",
   "defaultAgent": null,
+  "responseTimeZone": "",
   "verboseErrors": false,
   "sessionPicker": {
     "enabled": false,

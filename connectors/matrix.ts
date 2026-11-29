@@ -39,6 +39,7 @@ import {
 
 import { ACPClient, type ImageContent, type PermissionRequest } from "../src"
 import { getConfig } from "../src/config"
+import { presentACPResponse } from "../src/response-presentation"
 import { marked } from "marked"
 import {
   BaseConnector,
@@ -1147,7 +1148,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       await this.uploadDetectedFiles(context, attempt.toolResultsBuffer, attempt.responseBuffer)
 
       session.outputChars += cleanResponse.length
-      await this.sendReply(context, cleanResponse)
+      await this.sendReply(context, presentACPResponse(cleanResponse, "fresh"))
 
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
       const tools = attempt.toolCallCount > 0

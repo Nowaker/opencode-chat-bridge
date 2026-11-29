@@ -25,6 +25,7 @@ import {
   resolveRejectOption,
 } from "./permission-broker"
 import { ACPSessionStore } from "./session-store"
+import { presentACPResponse } from "./response-presentation"
 import { 
   resolveSessionWorkspace,
   ensureSessionDir, 
@@ -1800,7 +1801,8 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     let message = `${title}:\n`
     for (const item of useful) {
       const label = item.role === "user" ? "User" : item.role === "assistant" ? "Assistant" : "Tool"
-      message += `${label}: ${this.truncateMirrorItem(item.role, item.content)}\n`
+      const text = item.role === "assistant" ? presentACPResponse(item.content, "history") : item.content
+      message += `${label}: ${this.truncateMirrorItem(item.role, text)}\n`
     }
     if (message.length > 4000) message = message.slice(0, 3900).trimEnd() + "\n... [mirror update truncated]"
     return message
@@ -1924,7 +1926,8 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     message += "Recent history:\n"
     for (const item of useful) {
       const label = item.role === "user" ? "User" : item.role === "assistant" ? "Assistant" : "Tool"
-      const text = this.truncateHistoryItem(item.content)
+      const content = item.role === "assistant" ? presentACPResponse(item.content, "history") : item.content
+      const text = this.truncateHistoryItem(content)
       message += `${label}: ${text}\n`
     }
 
