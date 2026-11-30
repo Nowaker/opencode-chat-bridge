@@ -480,6 +480,8 @@ const protectedResponseCases = [
   },
 ]
 
+const historyBoundaryText = `${"x".repeat(775)} Time: 2000-01-02T05:57Z.`
+
 async function requestCompletion(clientId: string, text: string) {
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?clientId=${clientId}`)
   const chunks: string[] = []
@@ -521,6 +523,8 @@ lines.on("line", (line) => {
     for (const [sessionUpdate, text] of [
       ["user_message_chunk", "User quoted 2000-01-02T05:57Z."],
       ["agent_message_chunk", "    archive --at 2000-01-03T05:57Z\\n\\nCheck 05:57Z; dated 2000-01-02T05:57Z. Code: \u00602000-01-02T05:57Z\u0060"],
+      ["user_message_chunk", "Show the full timestamp near the preview boundary."],
+      ["agent_message_chunk", ${JSON.stringify(historyBoundaryText)}],
     ]) {
       send({ jsonrpc: "2.0", method: "session/update", params: {
         sessionId: message.params.sessionId,
@@ -615,7 +619,7 @@ lines.on("line", (line) => {
     expect(finalPacket.displayText).toBe(scenario.displayText)
   })
 
-  test("presents only dated assistant timestamps in reloaded ACP history", async () => {
+  test("presents dated assistant timestamps in reloaded ACP history only when they fit", async () => {
     const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?clientId=test-response-history`)
 
     try {
@@ -634,6 +638,7 @@ lines.on("line", (line) => {
       expect(response).toContain(
         "Assistant: archive --at 2000-01-03T05:57Z Check 05:57Z; dated 2000-01-02 14:57 GMT+9 (2000-01-02T05:57Z). Code: `2000-01-02T05:57Z`\n",
       )
+      expect(response).toContain(`Assistant: ${historyBoundaryText}\n`)
     } finally {
       ws.close()
     }
