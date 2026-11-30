@@ -1,4 +1,5 @@
 import { findInTextTimes, type InTextTime } from "./index.ts";
+import { excludeSpans, type TextSpan } from "./structured-parts.ts";
 
 const LOCAL_FORMAT = {
   calendar: "iso8601",
@@ -36,9 +37,15 @@ function utcReference(match: InTextTime, fraction: string): string {
 
 export function formatInTextTimes(
   text: string,
-  context: { readonly timeZone?: string | undefined; readonly createdAt?: number | undefined; readonly now: number },
+  context: {
+    readonly timeZone?: string | undefined;
+    readonly createdAt?: number | undefined;
+    readonly now: number;
+    readonly excludedSpans?: readonly TextSpan[] | undefined;
+  },
 ): string {
-  const matches = findInTextTimes(text, context.createdAt);
+  const detected = findInTextTimes(text, context.createdAt);
+  const matches = context.excludedSpans === undefined ? detected : excludeSpans(detected, context.excludedSpans);
   if (matches.length === 0) return text;
 
   let formatter: Intl.DateTimeFormat;
