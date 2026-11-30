@@ -24,7 +24,7 @@ import fs from "fs"
 import path from "path"
 import { ACPClient, type ImageContent } from "../src"
 import { getConfig } from "../src/config"
-import { presentACPResponse } from "../src/response-presentation"
+import { cleanACPResponse, presentACPResponse } from "../src/response-presentation"
 import {
   BaseConnector,
   type BaseSession,
@@ -32,8 +32,6 @@ import {
   ToolActivityController,
   shouldShowToolOutput,
   extractImagePaths,
-  removeImageMarkers,
-  sanitizeServerPaths,
 } from "../src"
 
 // =============================================================================
@@ -683,7 +681,7 @@ export class MattermostConnector extends BaseConnector<ChannelSession> {
       }
 
       // Send final response (never deduplicate against tool outputs)
-      const cleanResponse = sanitizeServerPaths(removeImageMarkers(responseBuffer))
+      const cleanResponse = cleanACPResponse(responseBuffer)
       if (cleanResponse) {
         session.outputChars += cleanResponse.length
         await this.sendReply(context, presentACPResponse(cleanResponse, "fresh"))

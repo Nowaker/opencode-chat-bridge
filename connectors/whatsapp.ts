@@ -28,7 +28,7 @@ import { Boom } from "@hapi/boom"
 import * as qrcode from "qrcode-terminal"
 import { ACPClient, type ImageContent, type PermissionRequest } from "../src"
 import { getConfig } from "../src/config"
-import { presentACPResponse } from "../src/response-presentation"
+import { cleanACPResponse, presentACPResponse } from "../src/response-presentation"
 import {
   BaseConnector,
   type BaseSession,
@@ -37,9 +37,6 @@ import {
   shouldShowToolOutput,
   extractImagePaths,
   extractDocPaths,
-  removeImageMarkers,
-  removeDocMarkers,
-  sanitizeServerPaths,
   applyAiPrefix,
   buildAiMessageChunks,
   looksLikeBridgeEcho,
@@ -658,7 +655,7 @@ export class WhatsAppConnector extends BaseConnector<ChatSession> {
       await this.uploadDetectedFiles(chatId, toolResultsBuffer, responseBuffer)
 
       // Clean response and send
-      const cleanResponse = sanitizeServerPaths(removeDocMarkers(removeImageMarkers(responseBuffer)))
+      const cleanResponse = cleanACPResponse(responseBuffer, "images-and-documents")
       if (cleanResponse) {
         session.outputChars += cleanResponse.length
         await this.sendMessage(chatId, presentACPResponse(cleanResponse, "fresh"))

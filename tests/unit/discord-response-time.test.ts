@@ -3,20 +3,17 @@ import { EventEmitter } from "node:events"
 import { DiscordConnector } from "../../connectors/discord"
 import { clearConfigCache } from "../../src/config"
 
-test("Discord delivers a line that fit before timestamp expansion and keeps a normal localized pair intact", async () => {
+async function deliverDiscordResponse(source: string): Promise<string[]> {
   const previousZone = process.env.ACP_RESPONSE_TIME_ZONE
   process.env.ACP_RESPONSE_TIME_ZONE = "Asia/Tokyo"
   clearConfigCache()
   try {
     const connector = new DiscordConnector()
-    const instant = "2000-01-02T05:57Z"
-    const fullLine = "x".repeat(2000 - instant.length - 1) + " " + instant
-    const shortLine = `A check at ${instant}.`
     const client = new EventEmitter()
     const session = { client, messageCount: 0, inputChars: 0, outputChars: 0, lastActivity: new Date() }
     Object.assign(client, {
       prompt: async () => {
-        client.emit("chunk", fullLine + "\n" + shortLine)
+        client.emit("chunk", source)
       },
     })
     Object.assign(connector, { getOrCreateSession: async () => session })
@@ -31,10 +28,28 @@ test("Discord delivers a line that fit before timestamp expansion and keeps a no
       "show times",
     ])
 
-    expect(delivered).toEqual([fullLine, `A check at 2000-01-02 14:57 GMT+9 (${instant}).`])
+    return delivered
   } finally {
     if (previousZone === undefined) delete process.env.ACP_RESPONSE_TIME_ZONE
     else process.env.ACP_RESPONSE_TIME_ZONE = previousZone
     clearConfigCache()
   }
+}
+
+test("Discord delivers a line that fit before timestamp expansion and keeps a normal localized pair intact", async () => {
+  const instant = "2000-01-02T05:57Z"
+  const fullLine = "x".repeat(2000 - instant.length - 1) + " " + instant
+  const shortLine = `A check at ${instant}.`
+
+  expect(await deliverDiscordResponse(`${fullLine}\n${shortLine}`)).toEqual([
+    fullLine,
+    `A check at 2000-01-02 14:57 GMT+9 (${instant}).`,
+  ])
+})
+
+test("Discord delivers leading indented code without formatting its timestamp", async () => {
+  const code = "    run --at 2000-01-02T05:57Z"
+  const delivered = await deliverDiscordResponse(`${code}\n\nCheck at 2000-01-02T05:57Z.`)
+
+  expect(delivered).toEqual([`${code}\n\nCheck at 2000-01-02 14:57 GMT+9 (2000-01-02T05:57Z).`])
 })

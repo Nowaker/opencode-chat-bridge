@@ -467,6 +467,39 @@ describe("web connector WebSocket", () => {
 // Image forwarding tests
 // =============================================================================
 
+const protectedResponseCases = [
+  {
+    kind: "intact JSON",
+    chunks: ['{\n  "time": "2000-01-02T05:', '57Z"\n}'],
+    displayText: undefined,
+  },
+  {
+    kind: "indented Markdown code with prose",
+    chunks: ["    run --at 2000-01-02T05:", "57Z\n\nCheck at 2000-01-02T05:57Z."],
+    displayText: "    run --at 2000-01-02T05:57Z\n\nCheck at 2000-01-02 14:57 GMT+9 (2000-01-02T05:57Z).",
+  },
+]
+
+async function requestCompletion(clientId: string, text: string) {
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?clientId=${clientId}`)
+  const chunks: string[] = []
+  try {
+    const finalPacket = await new Promise<{ type: "done"; displayText?: string }>((resolve, reject) => {
+      ws.onerror = () => reject(new Error("WebSocket failed"))
+      ws.onmessage = (event) => {
+        const packet = JSON.parse(event.data)
+        if (packet.type === "connected") ws.send(JSON.stringify({ type: "message", text }))
+        if (packet.type === "chunk") chunks.push(packet.text)
+        if (packet.type === "error") reject(new Error(packet.message))
+        if (packet.type === "done") resolve(packet)
+      }
+    })
+    return { chunks, finalPacket }
+  } finally {
+    ws.close()
+  }
+}
+
 describe("web connector image forwarding", () => {
   beforeAll(() => startServer({}, (cwd) => {
     const mockAcpPath = join(cwd, "mock-acp.js")
@@ -487,7 +520,7 @@ lines.on("line", (line) => {
   } else if (message.method === "session/load") {
     for (const [sessionUpdate, text] of [
       ["user_message_chunk", "User quoted 2000-01-02T05:57Z."],
-      ["agent_message_chunk", "Check 05:57Z; dated 2000-01-02T05:57Z. Code: \u00602000-01-02T05:57Z\u0060"],
+      ["agent_message_chunk", "    archive --at 2000-01-03T05:57Z\\n\\nCheck 05:57Z; dated 2000-01-02T05:57Z. Code: \u00602000-01-02T05:57Z\u0060"],
     ]) {
       send({ jsonrpc: "2.0", method: "session/update", params: {
         sessionId: message.params.sessionId,
@@ -497,9 +530,11 @@ lines.on("line", (line) => {
     send({ jsonrpc: "2.0", id: message.id, result: {} })
   } else if (message.method === "session/prompt") {
     const count = message.params.prompt.filter((part) => part.type === "image").length
-    const chunks = message.params.prompt.some((part) => part.text === "show times")
+    const prompt = message.params.prompt.find((part) => part.type === "text")?.text
+    const protectedChunks = ${JSON.stringify(Object.fromEntries(protectedResponseCases.map(({ kind, chunks }) => [kind, chunks])))}
+    const chunks = prompt === "show times"
       ? ["Now at 05:", "57Z; then 2000-01-02T05:57Z. Code: \u006005:57Z\u0060"]
-      : ["IMAGE_COUNT:" + count]
+      : protectedChunks[prompt] ?? ["IMAGE_COUNT:" + count]
     for (const text of chunks) {
       send({ jsonrpc: "2.0", method: "session/update", params: {
         sessionId: "mock-session",
@@ -562,31 +597,22 @@ lines.on("line", (line) => {
   })
 
   test("preserves raw ACP chunks and presents split timestamps only on completion", async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?clientId=test-response-times`)
-    const chunks: string[] = []
+    const { chunks, finalPacket } = await requestCompletion("test-response-times", "show times")
 
-    try {
-      const finalPacket = await new Promise<unknown>((resolve, reject) => {
-        ws.onerror = () => reject(new Error("WebSocket failed"))
-        ws.onmessage = (event) => {
-          const packet = JSON.parse(event.data)
-          if (packet.type === "connected") ws.send(JSON.stringify({ type: "message", text: "show times" }))
-          if (packet.type === "chunk") chunks.push(packet.text)
-          if (packet.type === "error") reject(new Error(packet.message))
-          if (packet.type === "done") resolve(packet)
-        }
-      })
+    expect(chunks).toEqual(["Now at 05:", "57Z; then 2000-01-02T05:57Z. Code: `05:57Z`"])
+    // 05:57Z is 14:57 on the send UTC date in Tokyo. A local date appears
+    // if the connector already crossed Tokyo midnight when it sent this.
+    expect(finalPacket).toEqual({
+      type: "done",
+      displayText: expect.stringMatching(/^Now at (?:\d{4}-\d{2}-\d{2} )?14:57 GMT\+9 \(05:57Z\); then 2000-01-02 14:57 GMT\+9 \(2000-01-02T05:57Z\)\. Code: `05:57Z`$/),
+    })
+  })
 
-      expect(chunks).toEqual(["Now at 05:", "57Z; then 2000-01-02T05:57Z. Code: `05:57Z`"])
-      // 05:57Z is 14:57 on the send UTC date in Tokyo. A local date appears
-      // if the connector already crossed Tokyo midnight when it sent this.
-      expect(finalPacket).toEqual({
-        type: "done",
-        displayText: expect.stringMatching(/^Now at (?:\d{4}-\d{2}-\d{2} )?14:57 GMT\+9 \(05:57Z\); then 2000-01-02 14:57 GMT\+9 \(2000-01-02T05:57Z\)\. Code: `05:57Z`$/),
-      })
-    } finally {
-      ws.close()
-    }
+  test.each(protectedResponseCases)("preserves $kind in the standalone completion", async (scenario) => {
+    const { chunks, finalPacket } = await requestCompletion(crypto.randomUUID(), scenario.kind)
+
+    expect(chunks).toEqual(scenario.chunks)
+    expect(finalPacket.displayText).toBe(scenario.displayText)
   })
 
   test("presents only dated assistant timestamps in reloaded ACP history", async () => {
@@ -606,7 +632,7 @@ lines.on("line", (line) => {
       expect(response).toContain("Session: mock-history-session\n")
       expect(response).toContain("User: User quoted 2000-01-02T05:57Z.\n")
       expect(response).toContain(
-        "Assistant: Check 05:57Z; dated 2000-01-02 14:57 GMT+9 (2000-01-02T05:57Z). Code: `2000-01-02T05:57Z`\n",
+        "Assistant: archive --at 2000-01-03T05:57Z Check 05:57Z; dated 2000-01-02 14:57 GMT+9 (2000-01-02T05:57Z). Code: `2000-01-02T05:57Z`\n",
       )
     } finally {
       ws.close()

@@ -1909,8 +1909,7 @@ export abstract class BaseConnector<TSession extends BaseSession> {
     message += `Session: ${session.sessionId}\n\n`
 
     const useful = history
-      .map(item => ({ role: item.role, content: item.content.trim() }))
-      .filter(item => item.content.length > 0)
+      .filter(item => item.content.trim().length > 0)
       .slice(-6)
 
     if (historyUnavailable) {
@@ -1956,7 +1955,7 @@ export abstract class BaseConnector<TSession extends BaseSession> {
       if (!content) continue
       if (item.role !== "tool") {
         flushTools()
-        output.push({ role: item.role, content })
+        output.push({ role: item.role, content: item.content })
         continue
       }
 

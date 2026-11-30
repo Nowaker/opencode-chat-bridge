@@ -30,7 +30,7 @@ import fs from "fs"
 import path from "path"
 import { ACPClient, type ImageContent } from "../src"
 import { getConfig } from "../src/config"
-import { presentACPResponse } from "../src/response-presentation"
+import { cleanACPResponse, presentACPResponse } from "../src/response-presentation"
 import {
   BaseConnector,
   CommandHandler,
@@ -40,9 +40,6 @@ import {
   shouldShowToolOutput,
   extractImagePaths,
   extractDocPaths,
-  removeImageMarkers,
-  removeDocMarkers,
-  sanitizeServerPaths,
   getSessionDir,
   ensureSessionDir,
 } from "../src"
@@ -1354,9 +1351,7 @@ export class TelegramConnector extends BaseConnector<ChatSession> {
         }
 
         // Final cleaned response
-        const cleanResponse = sanitizeServerPaths(
-          removeDocMarkers(removeImageMarkers(responseBuffer))
-        )
+        const cleanResponse = cleanACPResponse(responseBuffer, "images-and-documents")
         if (cleanResponse) {
           session.outputChars += cleanResponse.length
           await this.sendReply(context, presentACPResponse(cleanResponse, "fresh"))

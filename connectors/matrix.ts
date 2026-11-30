@@ -39,7 +39,7 @@ import {
 
 import { ACPClient, type ImageContent, type PermissionRequest } from "../src"
 import { getConfig } from "../src/config"
-import { presentACPResponse } from "../src/response-presentation"
+import { cleanACPResponse, presentACPResponse } from "../src/response-presentation"
 import { marked } from "marked"
 import {
   BaseConnector,
@@ -48,8 +48,6 @@ import {
   ToolActivityController,
   shouldShowToolOutput,
   extractImagePaths,
-  removeImageMarkers,
-  sanitizeServerPaths,
 } from "../src"
 
 // =============================================================================
@@ -1070,7 +1068,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       session.lastEventIds.set(context.replyThreadRootId, context.eventId)
 
       let attempt = await runAttempt(session)
-      let cleanResponse = sanitizeServerPaths(removeImageMarkers(attempt.responseBuffer))
+      let cleanResponse = cleanACPResponse(attempt.responseBuffer)
       let diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, cleanResponse)
 
       if (diagnostic?.source === "bridge-capture-lost") {
@@ -1080,7 +1078,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           `cleanChars=${diagnostic.cleanChars} chunks=${attempt.chunkCount} [${context.sessionId}]`,
         )
         attempt.responseBuffer = attempt.acpResponse
-        cleanResponse = sanitizeServerPaths(removeImageMarkers(attempt.responseBuffer))
+        cleanResponse = cleanACPResponse(attempt.responseBuffer)
         diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, cleanResponse)
       }
 
@@ -1105,7 +1103,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           session.inputChars += query.length
           session.lastEventIds.set(context.replyThreadRootId, context.eventId)
           attempt = await runAttempt(session)
-          cleanResponse = sanitizeServerPaths(removeImageMarkers(attempt.responseBuffer))
+          cleanResponse = cleanACPResponse(attempt.responseBuffer)
           diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, cleanResponse)
 
           if (diagnostic?.source === "bridge-capture-lost") {
@@ -1115,7 +1113,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
               `cleanChars=${diagnostic.cleanChars} chunks=${attempt.chunkCount} [${context.sessionId}]`,
             )
             attempt.responseBuffer = attempt.acpResponse
-            cleanResponse = sanitizeServerPaths(removeImageMarkers(attempt.responseBuffer))
+            cleanResponse = cleanACPResponse(attempt.responseBuffer)
             diagnostic = diagnoseEmptyResponse(attempt.acpResponse, attempt.responseBuffer, cleanResponse)
           }
 
