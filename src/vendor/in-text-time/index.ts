@@ -30,10 +30,22 @@ function utcMidnight(date: string): number {
   return instant;
 }
 
+/** Check the full original message, not individual Markdown text nodes. */
+export function isWholeJsonPayload(text: string): boolean {
+  if (!/^[\t\n\r ]*[\[{]/u.test(text)) return false;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+}
+
 export function findInTextTimes(text: string, createdAt?: number | undefined): readonly InTextTime[] {
   const candidates = new RegExp(CANDIDATE);
   let match = candidates.exec(text);
-  if (!match) return [];
+  if (!match || isWholeJsonPayload(text)) return [];
 
   const spans: InTextTime[] = [];
   const protectedRanges = protectedSpans(text);
