@@ -336,11 +336,11 @@ export function extractImagePaths(text: string): string[] {
  * @param text - Text containing image markers or path references
  * @returns Text with markers and path lines removed
  */
-export function removeImageMarkers(text: string): string {
-  return text
+export function removeImageMarkers(text: string, edgeWhitespace: "trim" | "preserve" = "trim"): string {
+  const result = text
     .replace(/\[DOCLIBRARY_IMAGE\][^\[]+\[\/DOCLIBRARY_IMAGE\]/gi, "")
     .replace(/Path:\s*\/[^\s\n]+\.(?:png|jpg|jpeg|gif|webp)\n?/gi, "")
-    .trim()
+  return edgeWhitespace === "trim" ? result.trim() : result
 }
 
 /**
@@ -404,8 +404,7 @@ export function extractDocPaths(text: string): string[] {
  * @param text - Text containing document markers
  * @returns Text with document markers removed
  */
-export function removeDocMarkers(text: string): string {
-  return text
-    .replace(/\[DOCLIBRARY_DOC\][^\[]+\[\/DOCLIBRARY_DOC\]/gi, "")
-    .trim()
+export function removeDocMarkers(text: string, edgeWhitespace: "trim" | "preserve" = "trim"): string {
+  const result = text.replace(/\[DOCLIBRARY_DOC\][^\[]+\[\/DOCLIBRARY_DOC\]/gi, "")
+  return edgeWhitespace === "trim" ? result.trim() : result
 }

@@ -27,7 +27,7 @@ import path from "path"
 import { App } from "@slack/bolt"
 import { ACPClient, type PermissionRequest } from "../src"
 import { getConfig } from "../src/config"
-import { presentACPResponse } from "../src/response-presentation"
+import { cleanACPResponse, presentACPResponse } from "../src/response-presentation"
 import {
   BaseConnector,
   type BaseSession,
@@ -35,8 +35,6 @@ import {
   ToolActivityController,
   shouldShowToolOutput,
   extractImagePaths,
-  removeImageMarkers,
-  sanitizeServerPaths,
 } from "../src"
 import { RelayClient, RelayError } from "../src/relay/client"
 import { fetchVoiceAudio, forwardVoice } from "../src/relay/voice"
@@ -792,7 +790,7 @@ export class SlackConnector extends BaseConnector<ChannelSession> {
       await this.uploadDetectedFiles(context, toolResultsBuffer, responseBuffer)
 
       // Clean response and send
-      const cleanResponse = sanitizeServerPaths(removeImageMarkers(responseBuffer))
+      const cleanResponse = cleanACPResponse(responseBuffer)
       if (cleanResponse) {
         session.outputChars += cleanResponse.length
         await this.sendReply(slackClient, context, presentACPResponse(cleanResponse, "fresh"))

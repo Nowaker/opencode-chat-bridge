@@ -94,6 +94,8 @@ Set the top-level `responseTimeZone` in `chat-bridge.json` (for example, `"Ameri
 
 On Slack, Matrix, Discord, WhatsApp, Telegram, Mattermost and web, standalone ACP replies show recognized timestamps in that zone with the UTC original or equivalent in parentheses, for example `23:57 CST (05:57Z)`. The connector uses the UTC date of the fresh send for bare `Z` times. History previews and mirror updates have no message creation date, so they keep bare times unchanged and convert explicitly dated instants. A date is shown when the converted instant falls on a different local day than the send. Tool output and relay-mode messages are not changed by this setting.
 
+Timestamp presentation leaves times inside a complete JSON object or array, and inside Markdown code, as written. Formatting runs before platform chunking and before ACP history previews are flattened and clipped.
+
 Discord keeps the original text of a line if localization alone would push it past Discord's 2,000-character limit. Other lines in the reply remain localized.
 
 The web widget streams original chunks and applies the display text only when the answer is complete. Browser-local history stores and reopens the original text: the browser has no ACP presentation context when it reopens a local snapshot. Native browser selection and copy use the visible text, including any localized times shown in the live answer.

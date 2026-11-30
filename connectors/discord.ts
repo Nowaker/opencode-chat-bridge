@@ -30,11 +30,9 @@ import {
   ToolActivityController,
   shouldShowToolOutput,
   extractImagePaths,
-  removeImageMarkers,
-  sanitizeServerPaths,
 } from "../src"
 import { getConfig } from "../src/config"
-import { presentACPResponse } from "../src/response-presentation"
+import { cleanACPResponse, presentACPResponse } from "../src/response-presentation"
 
 // =============================================================================
 // Configuration
@@ -334,7 +332,7 @@ export class DiscordConnector extends BaseConnector<ChannelSession> {
       }
 
       // Clean response and send
-      const cleanResponse = sanitizeServerPaths(removeImageMarkers(responseBuffer))
+      const cleanResponse = cleanACPResponse(responseBuffer)
       if (cleanResponse) {
         session.outputChars += cleanResponse.length
         
