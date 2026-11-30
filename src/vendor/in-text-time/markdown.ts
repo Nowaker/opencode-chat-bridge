@@ -7,8 +7,10 @@ type Fence = {
 
 const QUOTE = /^ {0,3}> ?/u;
 const LIST_ITEM = /^ {0,3}([-+*]|\d{1,9}[.)])( +|$)/u;
+const BLANK = /^ *$/u;
 const THEMATIC_BREAK = /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$/u;
 const HEADING = /^ {0,3}#{1,6}(?: +|$)/u;
+const SETEXT = /^ {0,3}(?:=+|-+) *$/u;
 const FENCE_OPEN = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/u;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
 const LOCAL_FIELD = /^\s*(?:[\w.-]*_local|"[\w.-]*_local"|'[\w.-]*_local')[ \t]*[:=]/u;
@@ -59,7 +61,7 @@ function continueContainers(line: string, containers: readonly Container[]): { r
     } else {
       const indent = " ".repeat(container);
       if (content.startsWith(indent)) content = content.slice(indent.length);
-      else if (content.trim() !== "") break;
+      else if (!BLANK.test(content)) break;
     }
     depth++;
   }
@@ -134,20 +136,22 @@ export function* protectedSpans(text: string): IterableIterator<Span, void> {
       proseStart = start;
     }
 
-    const continuingParagraph: boolean = paragraph && sameContainers;
-    const { content, opened } = stripOpeningContainers(continued.content, continuingParagraph);
+    const { content, opened } = stripOpeningContainers(continued.content, paragraph && sameContainers);
+    const continuingParagraph: boolean = paragraph && sameContainers && opened.length === 0;
     const marker = FENCE_OPEN.exec(content)?.[1];
     const protectedLine = LOCAL_FIELD.test(content) || LINK_DEFINITION.test(content);
-    const blank = content.trim() === "";
-    const block = marker !== undefined || protectedLine || HEADING.test(content) || THEMATIC_BREAK.test(content);
+    const blank = BLANK.test(content);
+    const block: boolean = marker !== undefined || protectedLine || HEADING.test(content) || THEMATIC_BREAK.test(content) ||
+      (continuingParagraph && SETEXT.test(content));
     const lazyParagraph = !sameContainers && paragraph && opened.length === 0 && !blank && !block;
     if (lazyParagraph) continue;
     if (!sameContainers || opened.length > 0) containers = [...containers.slice(0, continued.depth), ...opened];
-    paragraph = !blank && !block && (!content.startsWith("    ") || (continuingParagraph && opened.length === 0));
-    if (marker === undefined && !protectedLine && !blank) continue;
+    const indentedCode: boolean = !blank && !continuingParagraph && content.startsWith("    ");
+    paragraph = !blank && !block && !indentedCode;
+    if (marker === undefined && !protectedLine && !indentedCode && !blank) continue;
     yield* inlineSpans(text, { start: proseStart, end: start });
     if (marker !== undefined) fence = { start, marker };
-    else if (protectedLine) yield { start, end };
+    else if (protectedLine || indentedCode) yield { start, end };
     proseStart = end;
   }
   if (fence !== undefined) yield { start: fence.start, end: text.length };

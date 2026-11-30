@@ -97,6 +97,37 @@
     "expected": [{ "start": 4, "end": 21, "instant": 1795860900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28T10:15Z" }]
   },
   {
+    "name": "leaves a complete JSON object raw",
+    "text": "{\"at\":\"2026-11-29T05:57Z\"}",
+    "expected": []
+  },
+  {
+    "name": "leaves a complete JSON array raw even with surrounding whitespace and escaped payload",
+    "text": " \t[\r\n  {\"key\\\"[\":\"2026-11-29T05:57Z\"}, \"05:57Z\"\r\n]\n",
+    "createdAt": 1795931880000,
+    "expected": []
+  },
+  {
+    "name": "does not mistake a clipped JSON object for an intact payload",
+    "text": "{\"at\":\"2026-11-29T05:57Z\"",
+    "expected": [{ "start": 7, "end": 24, "instant": 1795931820000, "precision": "minute", "inferredDate": false, "original": "2026-11-29T05:57Z" }]
+  },
+  {
+    "name": "does not mistake a clipped JSON string value or quoted prose for an intact payload",
+    "text": "\"05:57Z\"",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 1, "end": 7, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
+  },
+  {
+    "name": "does not identify JSON by a balanced prefix when the message continues in prose",
+    "text": "[\"05:57Z\"] then 06:00Z",
+    "createdAt": 1795931880000,
+    "expected": [
+      { "start": 2, "end": 8, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" },
+      { "start": 16, "end": 22, "instant": 1795932000000, "precision": "minute", "inferredDate": true, "original": "06:00Z" }
+    ]
+  },
+  {
     "name": "keeps a CRLF provenance sibling raw and the canonical date detectable",
     "text": "[vibeterm_metadata]\r\nsent_at: 2026-11-28T10:15Z\r\nsent_at_local: 2026-11-28T04:15-06:00 (America/Chicago)\r\n[/vibeterm_metadata]",
     "expected": [{ "start": 30, "end": 47, "instant": 1795860900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28T10:15Z" }]
@@ -150,16 +181,54 @@
     "expected": [{ "start": 85, "end": 91, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
   },
   {
-    "name": "does not borrow an ended list's indentation to open a fence in prose",
+    "name": "treats four-plus columns after an ended list as indented code, not list prose",
     "text": "100. checklist\n\nOutside.\n\n     ~~~\n     2026-11-29T05:57Z\n     ~~~\n     path/05:57Z.log",
     "createdAt": 1795931880000,
-    "expected": [{ "start": 40, "end": 57, "instant": 1795931820000, "precision": "minute", "inferredDate": false, "original": "2026-11-29T05:57Z" }]
+    "expected": []
   },
   {
-    "name": "does not treat an ordered marker other than one as a list that interrupts prose",
+    "name": "protects indented code after prose that an ordered marker other than one cannot interrupt",
     "text": "Prose\n100. checklist\n\n     ~~~\n     2026-11-29T05:57Z\n     ~~~",
     "createdAt": 1795931880000,
-    "expected": [{ "start": 36, "end": 53, "instant": 1795931820000, "precision": "minute", "inferredDate": false, "original": "2026-11-29T05:57Z" }]
+    "expected": []
+  },
+  {
+    "name": "protects standalone four-space indented code and resumes at the first dedented prose line",
+    "text": "    2026-11-29T05:57Z\nOutside at 05:57Z",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 33, "end": 39, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
+  },
+  {
+    "name": "protects top-level tab-indented code",
+    "text": "\t2026-11-29T05:57Z",
+    "expected": []
+  },
+  {
+    "name": "protects relative indented code under a quoted list and preserves CRLF prose offsets",
+    "text": "> - checklist\r\n>\r\n>   \t 2026-11-29T05:57Z\r\n>   Check 05:57Z",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 53, "end": 59, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
+  },
+  {
+    "name": "protects indented code after a setext heading without a blank line",
+    "text": "Heading\n=======\n    2026-11-29T05:57Z",
+    "expected": []
+  },
+  {
+    "name": "does not let indentation interrupt an open paragraph",
+    "text": "Details:\n    2026-11-29T05:57Z",
+    "expected": [{ "start": 13, "end": 30, "instant": 1795931820000, "precision": "minute", "inferredDate": false, "original": "2026-11-29T05:57Z" }]
+  },
+  {
+    "name": "does not treat a list continuation as code based on absolute indentation",
+    "text": "100. checklist\n\n     2026-11-29T05:57Z",
+    "expected": [{ "start": 21, "end": 38, "instant": 1795931820000, "precision": "minute", "inferredDate": false, "original": "2026-11-29T05:57Z" }]
+  },
+  {
+    "name": "does not let relative indentation interrupt an open list paragraph",
+    "text": "- checklist\n      05:57Z",
+    "createdAt": 1795931880000,
+    "expected": [{ "start": 18, "end": 24, "instant": 1795931820000, "precision": "minute", "inferredDate": true, "original": "05:57Z" }]
   },
   {
     "name": "leaves the remainder of an unclosed top-level fence raw",
