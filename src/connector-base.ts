@@ -25,7 +25,7 @@ import {
   resolveRejectOption,
 } from "./permission-broker"
 import { ACPSessionStore } from "./session-store"
-import { presentACPResponse } from "./response-presentation"
+import { formatACPHistoryPreview } from "./response-presentation"
 import { 
   resolveSessionWorkspace,
   ensureSessionDir, 
@@ -1798,14 +1798,7 @@ export abstract class BaseConnector<TSession extends BaseSession> {
 
     if (useful.length === 0) return ""
 
-    let message = `${title}:\n`
-    for (const item of useful) {
-      const label = item.role === "user" ? "User" : item.role === "assistant" ? "Assistant" : "Tool"
-      const text = item.role === "assistant" ? presentACPResponse(item.content, "history") : item.content
-      message += `${label}: ${this.truncateMirrorItem(item.role, text)}\n`
-    }
-    if (message.length > 4000) message = message.slice(0, 3900).trimEnd() + "\n... [mirror update truncated]"
-    return message
+    return formatACPHistoryPreview(`${title}:\n`, useful, "mirror")
   }
 
   private async handleReloadCommand(
@@ -1922,22 +1915,11 @@ export abstract class BaseConnector<TSession extends BaseSession> {
       return message
     }
 
-    message += "Recent history:\n"
-    for (const item of useful) {
-      const label = item.role === "user" ? "User" : item.role === "assistant" ? "Assistant" : "Tool"
-      const content = item.role === "assistant" ? presentACPResponse(item.content, "history") : item.content
-      const text = this.truncateHistoryItem(content)
-      message += `${label}: ${text}\n`
-    }
-
-    if (message.length > 6000) {
-      message = message.slice(0, 5900).trimEnd() + "\n... [history truncated]"
-    }
-    return message
+    return formatACPHistoryPreview(`${message}Recent history:\n`, useful, "history")
   }
 
-  private compactMirrorHistory(history: LoadedSessionHistoryItem[]): { role: string; content: string }[] {
-    const output: { role: string; content: string }[] = []
+  private compactMirrorHistory(history: LoadedSessionHistoryItem[]): Pick<LoadedSessionHistoryItem, "role" | "content">[] {
+    const output: Pick<LoadedSessionHistoryItem, "role" | "content">[] = []
     const toolGroups = new Map<string, { name: string; target: string; count: number; result: string }>()
 
     const flushTools = () => {
@@ -1991,19 +1973,6 @@ export abstract class BaseConnector<TSession extends BaseSession> {
       return trimmed.length > 160 ? trimmed.slice(0, 157) + "..." : trimmed
     }
     return ""
-  }
-
-  private truncateHistoryItem(text: string): string {
-    const singleLine = text.replace(/\s+/g, " ").trim()
-    if (singleLine.length <= 800) return singleLine
-    return singleLine.slice(0, 797) + "..."
-  }
-
-  private truncateMirrorItem(role: string, text: string): string {
-    const singleLine = text.replace(/\s+/g, " ").trim()
-    const max = role === "tool" ? 500 : 800
-    if (singleLine.length <= max) return singleLine
-    return singleLine.slice(0, max - 3) + "..."
   }
 
   private async handleStatusCommand(

@@ -96,6 +96,8 @@ On Slack, Matrix, Discord, WhatsApp, Telegram, Mattermost and web, standalone AC
 
 Timestamp presentation leaves times inside a complete JSON object or array, and inside Markdown code, as written. Formatting runs before platform chunking and before ACP history previews are flattened and clipped.
 
+If localization pushes a preview past its overall limit (6,000 characters for history, 4,000 for mirrors) but the unlocalized preview fits, the bridge sends the full unlocalized preview. If the unlocalized preview also exceeds that limit, clipping still applies. A localized line that would be clipped uses the original time text instead.
+
 Discord keeps the original text of a line if localization alone would push it past Discord's 2,000-character limit. Other lines in the reply remain localized.
 
 The web widget streams original chunks and applies the display text only when the answer is complete. Browser-local history stores and reopens the original text: the browser has no ACP presentation context when it reopens a local snapshot. Native browser selection and copy use the visible text, including any localized times shown in the live answer.
