@@ -70,7 +70,8 @@ test("writes a private config the connector accepts, from group names alone, and
   })
   expect(statSync(f.path).mode & 0o777).toBe(0o600)
   expect(output).toContain('AI group "Vibeterm AI": 3 member(s).')
-  expect(output).not.toMatch(/\d{5,}|@/)
+  // Without the path it saved to: a temporary folder's name can hold as many digits in a row as an id.
+  expect(output.replace(f.path, "")).not.toMatch(/\d{5,}|@/)
   expect(f.closed()).toBe(true)
   using _released = lockDedicatedAuth(f.authDir)
 })
