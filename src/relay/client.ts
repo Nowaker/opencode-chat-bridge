@@ -82,6 +82,10 @@ export class RelayClient {
     await this.call("POST", "/v1/outbox/nack", { outboxId, error, definite }, 15_000)
   }
 
+  async markUncertain(outboxId: string): Promise<void> {
+    await this.call("POST", "/v1/outbox/uncertain", { outboxId, reason: "provider submission unconfirmed" }, 15_000)
+  }
+
   async typing(request: TypingRequest): Promise<void> {
     await this.call("POST", "/v1/typing", request, 5_000)
   }
