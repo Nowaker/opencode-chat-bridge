@@ -141,6 +141,9 @@ test("a freshly linked device answers the owner's first post once, in place, and
   const { whatsapp, relay } = bridge
   const connector = await bridge.connect()
   await connector.online()
+  const second = await bridge.connect()
+  expect({ exit: await second.exited, status: second.status.all }).toEqual({ exit: 1, status: ["auth-locked"] })
+
   await whatsapp.post(owner, ai, { conversation: "!oc how are you" }, { id: "FIRST" })
   const post = await relay.posts.first(() => true)
   expect(post).toMatchObject({ route: "whatsapp", roomId: ai.id, eventId: "FIRST", sender: `${owner.pn}@s.whatsapp.net`, text: "how are you" })

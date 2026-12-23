@@ -28,7 +28,7 @@ function preparePrivateDirectory(path: string): void {
 
 async function main(args: readonly string[]): Promise<number> {
   if (args.length === 1 && args[0] === "--help") {
-    writeSync(1, "Usage: bun --no-env-file scripts/whatsapp-dedicated.ts --config ABSOLUTE_PRIVATE_FILE\nExit status: 0 stopped; 1 operational failure; 2 config/auth/identity refusal; 3 provider logout or removal.\n")
+    writeSync(1, "Usage: bun --no-env-file scripts/whatsapp-dedicated.ts --config ABSOLUTE_PRIVATE_FILE\nExit status: 0 stopped; 1 operational failure, or another process holds the login; 2 config/auth/identity refusal; 3 provider logout or removal.\n")
     return 0
   }
   const [option, path] = args
@@ -110,6 +110,8 @@ if (import.meta.main) {
     process.exitCode = await main(process.argv.slice(2))
   } catch (error) {
     status(error instanceof DedicatedRefusal ? error.code : "operational-error")
-    process.exitCode = error instanceof DedicatedRefusal ? 2 : 1
+    // The login can be held by a connector that is still closing its connection. Another run may help then, and until the
+    // lock is free it never reaches WhatsApp.
+    process.exitCode = error instanceof DedicatedRefusal && error.code !== "auth-locked" ? 2 : 1
   }
 }
