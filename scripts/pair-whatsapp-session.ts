@@ -1,5 +1,7 @@
 import { DisconnectReason } from "baileys"
 import type { AuthenticationState, ConnectionState, SignalKeyStore } from "baileys"
+import { isRecord } from "../src/otp/guards"
+import { closeCode } from "../src/whatsapp/dedicated-provider"
 import { linkedOwner, PairingError } from "./pair-whatsapp-store"
 
 type PairingMethod = { readonly kind: "phone"; readonly number: string } | { readonly kind: "qr" }
@@ -43,12 +45,10 @@ function runAttempt({ socket, method, authenticated, show, signal }: Attempt): P
     function update(event: Partial<ConnectionState>): void {
       try {
         if (event.connection === "close") {
-          const error = event.lastDisconnect?.error
-          const output = error && "output" in error ? error.output : undefined
-          const status = typeof output === "object" && output && "statusCode" in output ? output.statusCode : undefined
+          const status = closeCode(event.lastDisconnect?.error)
           if (status === DisconnectReason.restartRequired && authenticated()) finish("restart")
           else if (status === DisconnectReason.loggedOut) finish(new PairingError(4, "WhatsApp rejected or logged out the socket."))
-          else finish(new PairingError(4, "WhatsApp disconnected before enrollment could be verified."))
+          else finish(new PairingError(4, `WhatsApp disconnected before enrollment could be verified${status === undefined ? "" : ` (code ${status})`}.`))
         } else if (event.connection === "open") {
           if (authenticated()) finish("open")
           else finish(new PairingError(4, "Socket opened without a verified linked-device identity."))
@@ -64,7 +64,10 @@ function runAttempt({ socket, method, authenticated, show, signal }: Attempt): P
               if (!active || newLogin) return
               if (!/^[A-Z0-9]{8}$/.test(value)) throw new PairingError(4, "WhatsApp returned no usable pairing code.")
               show({ kind: "code", value })
-            }).catch(() => finish(new PairingError(4, "Phone-code request failed. The --qr option uses a separate attempt.")))
+            }).catch((error: unknown) => {
+              const code = isRecord(error) && typeof error.data === "number" ? ` (code ${error.data})` : ""
+              finish(new PairingError(4, `Phone-code request failed${code}. The --qr option uses a separate attempt.`))
+            })
           }
         } else if (event.qr && !method) {
           finish(new PairingError(4, "WhatsApp requested new enrollment after the linked device restarted."))

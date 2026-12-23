@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BufferJSON, initAuthCreds } from "baileys"
+import { BufferJSON, initAuthCreds, proto } from "baileys"
 import { loadDedicatedAuth, lockDedicatedAuth } from "../../src/whatsapp/dedicated-auth"
 import { DedicatedRefusal, loadDedicatedConfig } from "../../src/whatsapp/dedicated-config"
 
@@ -27,29 +27,16 @@ test("only owned 0600 config files are accepted, and a symlink cannot redirect c
   expect(() => loadDedicatedConfig(f.path)).toThrow("config")
 })
 
-test("dedicated console suppresses real libsignal session dumps without silencing fixed status writes", () => {
-  const root = new URL("../../", import.meta.url).pathname
+test("nothing a library logs to the console gets out, but the fixed status lines do", () => {
   const script = `
     const { silenceDedicatedConsole } = await import("./src/whatsapp/dedicated-console.ts")
-    if (process.argv.includes("quiet")) silenceDedicatedConsole()
-    const { default: SessionRecord } = await import("libsignal/src/session_record.js")
-    const session = { indexInfo: { closed: -1 }, syntheticMarker: "fixture-session-do-not-print" }
-    const record = new SessionRecord()
-    record.closeSession(session)
-    record.closeSession(session)
-    if (session.indexInfo.closed === -1) process.exit(4)
+    silenceDedicatedConsole()
+    for (const method of ["log", "info", "warn", "error", "debug", "dir", "table", "trace"]) console[method]("private")
     const { writeSync } = await import("node:fs")
     writeSync(1, "status\\n")
   `
-  const control = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], { cwd: root })
-  expect(control.exitCode).toBe(0)
-  expect(control.stdout.toString()).toContain("fixture-session-do-not-print")
-  expect(control.stderr.toString()).toContain("fixture-session-do-not-print")
-
-  const quiet = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script, "quiet"], { cwd: root })
-  expect(quiet.exitCode).toBe(0)
-  expect(quiet.stdout.toString()).toBe("status\n")
-  expect(quiet.stderr.toString()).toBe("")
+  const { exitCode, stdout, stderr } = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], { cwd: new URL("../../", import.meta.url).pathname })
+  expect({ exitCode, stdout: stdout.toString(), stderr: stderr.toString() }).toEqual({ exitCode: 0, stdout: "status\n", stderr: "" })
 })
 
 test("pairing and production cannot hold the lock on the same inode at once, and release does not replace the lock", () => {
@@ -80,7 +67,7 @@ test("registered credentials with the matching pairing marker reopen without lin
   const creds = initAuthCreds()
   creds.me = { id: "15550001111:4@s.whatsapp.net" }
   creds.registered = true
-  creds.account = { details: Buffer.alloc(1), accountSignature: Buffer.alloc(64), accountSignatureKey: Buffer.alloc(32), deviceSignature: Buffer.alloc(64) }
+  creds.account = proto.ADVSignedDeviceIdentity.create({ details: Buffer.alloc(1), accountSignature: Buffer.alloc(64), accountSignatureKey: Buffer.alloc(32), deviceSignature: Buffer.alloc(64) })
   writeFileSync(join(f.config.authDir, "creds.json"), JSON.stringify(creds, BufferJSON.replacer), { mode: 0o600 })
   const marker = join(f.config.authDir, "dedicated-link.json")
   const record = { version: 1, pairedAt: 1, ownerJid: f.config.ownerJid, registrationId: creds.registrationId }

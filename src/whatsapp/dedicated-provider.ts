@@ -1,10 +1,10 @@
-import makeWASocket, { generateMessageIDV2 } from "baileys"
-import type { AuthenticationState, BaileysEventEmitter, BinaryNode, Contact, GroupMetadata, SocketConfig, WAMessage } from "baileys"
+import makeWASocket, { fetchLatestWaWebVersion, generateMessageIDV2 } from "baileys"
+import type { AuthenticationCreds, AuthenticationState, BaileysEventEmitter, BinaryNode, CacheStore, Contact, GroupMetadata, proto, SocketConfig, WAMessage, WAMessageKey, WAVersion } from "baileys"
 import { isRecord } from "../otp/guards"
 import type { ReplyDisposition } from "./dedicated-attempts"
 import { canonicalAccountJid, DedicatedRefusal } from "./dedicated-config"
 import type { DedicatedConfig } from "./dedicated-config"
-import { bindOwner, familyRosterMatches, oneAiMessage, providerMessageId } from "./dedicated-scope"
+import { bindOwner, familyRosterMatches, memberJids, oneAiMessage, providerMessageId } from "./dedicated-scope"
 import type { AiParent } from "./dedicated-scope"
 import { FamilyNotificationNotSubmitted } from "./family-notify"
 
@@ -13,9 +13,23 @@ const silentLogger: SocketConfig["logger"] = {
   trace() {}, debug() {}, info() {}, warn() {}, error() {},
 }
 
+/**
+ * For a post it can't decrypt, Baileys first messages the owner's phone, and only then sends the receipt that makes the
+ * sender encrypt the post again. The receipt is all this connection needs, and it sends no message of its own accord,
+ * so the phone always counts as asked already.
+ */
+const phoneAlreadyAsked: CacheStore = {
+  get<T>(): T {
+    const asked: unknown = true
+    return asked as T
+  },
+  set() {}, del() {}, flushAll() {},
+}
+
 /** Without `aiGroupJid` the connection can only look: nothing it can send has a target. */
 export type ProviderScope = Pick<DedicatedConfig, "ownerJid" | "family"> & { readonly aiGroupJid?: string }
-export type ProviderFactory = () => Provider
+/** Without a version, the socket announces the one its Baileys was released with. */
+export type ProviderFactory = (version?: WAVersion) => Provider
 export interface Provider {
   readonly ev: Pick<BaileysEventEmitter, "on" | "off">
   readonly user: Contact | undefined
@@ -26,7 +40,7 @@ export interface Provider {
 }
 
 type BaileysSocket = ReturnType<typeof makeWASocket>
-type WireSocket = Pick<BaileysSocket, "ev" | "end" | "groupFetchAllParticipating" | "groupMetadata" | "sendMessage"> & {
+type WireSocket = Pick<BaileysSocket, "ev" | "end" | "groupFetchAllParticipating" | "groupMetadata" | "sendMessage" | "sendPresenceUpdate"> & {
   readonly authState: Pick<AuthenticationState, "creds">
   readonly ws: { readonly isClosed: boolean; once(event: "close", callback: () => void): unknown }
   readonly waitForMessage: (id: string, timeoutMs: number) => Promise<BinaryNode | undefined>
@@ -38,16 +52,48 @@ export class ProviderSendError extends Error {
   constructor() { super("provider send unconfirmed") }
 }
 
-/** The SDK resolves sendMessage after writing the frame, before the server's acknowledgement. */
-async function submit(socket: WireSocket, target: { readonly group: string; readonly quoted?: WAMessage }, text: string): Promise<string> {
+/** The version WhatsApp's own web client runs right now, if it can be read. */
+export async function newestVersion(): Promise<WAVersion | undefined> {
+  const { version, isLatest } = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) })
+  return isLatest ? version : undefined
+}
+
+type Target = { readonly group: string; readonly readers: ReadonlySet<string>; readonly quoted?: WAMessage }
+type Sent = Pick<Target, "group" | "readers"> & { readonly content: proto.IMessage }
+const MAX_SENT = 100
+
+/** What went out lately: a phone that can't decrypt a message asks for it again, and only those it was meant for get it. */
+class SentMessages {
+  private readonly byId = new Map<string, Sent>()
+
+  add(id: string, sent: Sent): void {
+    this.byId.set(id, sent)
+    const [oldest] = this.byId.keys()
+    if (oldest !== undefined && this.byId.size > MAX_SENT) this.byId.delete(oldest)
+  }
+
+  forReader({ remoteJid, id, participant }: WAMessageKey): proto.IMessage | undefined {
+    const sent = id ? this.byId.get(id) : undefined
+    const reader = canonicalAccountJid(participant)
+    if (sent && sent.group === remoteJid && reader && sent.readers.has(reader)) return sent.content
+  }
+
+  includes(content: proto.IMessage): boolean {
+    return [...this.byId.values()].some((sent) => sent.content === content)
+  }
+}
+
+/**
+ * The SDK resolves sendMessage after writing the frame, before the server's acknowledgement. What it rejects with is not
+ * always an Error: a connection that closes meanwhile rejects with the bare close code.
+ */
+async function submit(socket: WireSocket, target: Target, text: string, messages: SentMessages): Promise<string> {
   const id = generateMessageIDV2(socket.authState.creds.me?.id)
-  const ack = socket.waitForMessage(id, 25_000).catch((error: unknown) => {
-    if (error instanceof Error) return undefined
-    throw error
-  })
+  const ack = socket.waitForMessage(id, 25_000).catch(() => undefined)
   const sent = await socket.sendMessage(target.group, { text, linkPreview: null }, {
     messageId: id, quoted: target.quoted,
   })
+  if (sent?.message) messages.add(id, { group: target.group, readers: target.readers, content: sent.message })
   const response = await ack
   if (sent?.key.id !== id || sent.key.remoteJid !== target.group || response?.tag !== "ack" || response.attrs.class !== "message" ||
       response.attrs.id !== id || response.attrs.from !== target.group || response.attrs.error !== undefined) throw new ProviderSendError()
@@ -55,7 +101,8 @@ async function submit(socket: WireSocket, target: { readonly group: string; read
 }
 
 export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: OpenWire = makeWASocket): ProviderFactory {
-  return () => {
+  const messages = new SentMessages()
+  return (version) => {
     let authClosed = false
     let authFailed = false
     const pendingAuth = new Set<Promise<unknown>>()
@@ -66,14 +113,28 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       void operationResult.then(() => pendingAuth.delete(operationResult), () => {
         pendingAuth.delete(operationResult)
         authFailed = true
+        void end(new DedicatedRefusal("credentials"))
       })
       return operationResult
     }
     let familySnapshot: GroupMetadata | undefined
     let activeSend: (() => void) | undefined
+    let lastSend: Promise<void> = Promise.resolve()
+    /** One send at a time: the patch hook below cannot tell whose message Baileys is about to encrypt. */
+    function inTurn<T>(send: () => Promise<T>): Promise<T> {
+      const result = lastSend.then(send)
+      lastSend = result.then(() => {}, () => {})
+      return result
+    }
     const { keys } = auth.state
     const socket = openWire({
-      auth: { creds: auth.state.creds, keys: { get: (type, ids) => track(() => keys.get(type, ids)), set: (data) => track(() => keys.set(data)) } },
+      ...(version && { version }),
+      auth: { creds: auth.state.creds, keys: {
+        get: (type, ids) => track(() => keys.get(type, ids)),
+        // Baileys would add a file to the login folder for every message, to read votes and edits with later. It also
+        // remembers them for as long as the connection lasts, which is enough here.
+        set: ({ "message-secret": _secrets, ...data }) => track(() => keys.set(data)),
+      } },
       logger: silentLogger,
       connectTimeoutMs: 20_000,
       defaultQueryTimeoutMs: 15_000,
@@ -84,18 +145,23 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       shouldIgnoreJid: (jid) => {
         const canonical = canonicalAccountJid(jid)
         const self = bindOwner(auth.state.creds.me, config.ownerJid)
-        // An ignored group message is refused unread, and the sender's group key inside it is lost for good.
-        // Until the AI group is known, any group may be the one.
-        const group = config.aiGroupJid === undefined ? jid.endsWith("@g.us") : jid === config.aiGroupJid
+        // What an ignored group sends is refused unread: the senders' group keys, and the family group's requests for
+        // new keys, without which a reinstalled phone could never read a note again. Until the AI group is known, any
+        // group may be the one.
+        const group = config.aiGroupJid === undefined ? jid.endsWith("@g.us") : jid === config.aiGroupJid || jid === config.family?.groupJid
         return !group && !(canonical && self?.has(canonical))
       },
       fireInitQueries: false,
       emitOwnEvents: false,
       enableRecentMessageCache: false,
       enableAutoSessionRecreation: false,
-      maxMsgRetryCount: 0,
-      getMessage: async () => undefined,
+      // A post that can't be decrypted is asked for again. A connection that only looks sees every group and asks for nothing.
+      maxMsgRetryCount: config.aiGroupJid === undefined ? 0 : 5,
+      placeholderResendCache: phoneAlreadyAsked,
+      getMessage: async (key) => messages.forReader(key),
       patchMessageBeforeSending: (message) => {
+        // A message that already went out goes only to the device that asked for it again.
+        if (messages.includes(message)) return message
         if (!activeSend) throw new ProviderSendError()
         activeSend()
         return message
@@ -108,13 +174,17 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
     })
     let ending: Promise<void> | undefined
     const end = (reason?: Error): Promise<void> => ending ??= socket.end(reason)
-    const saveCreds = (): void => {
-      void track(auth.saveCreds).catch((error: unknown) => {
-        const failure = error instanceof Error ? new DedicatedRefusal("credentials") : new ProviderSendError()
-        void end(failure)
-      })
-    }
+    const saveCreds = (): void => { void track(auth.saveCreds).catch(() => {}) }
     socket.ev.on("creds.update", saveCreds)
+    // Baileys passes a new profile name on in a way that makes WhatsApp count this device as online, and while one is,
+    // the phone gets no notifications.
+    let profileName = auth.state.creds.me?.name
+    const stayOffline = ({ me }: Partial<AuthenticationCreds>): void => {
+      if (!me?.name || me.name === profileName) return
+      profileName = me.name
+      void socket.sendPresenceUpdate("unavailable").catch(() => {})
+    }
+    socket.ev.on("creds.update", stayOffline)
 
     return {
       ev: socket.ev,
@@ -125,6 +195,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
         await end()
         if (!ws.isClosed) await closed
         socket.ev.off("creds.update", saveCreds)
+        socket.ev.off("creds.update", stayOffline)
         authClosed = true
         await Promise.allSettled([...pendingAuth])
         if (authFailed) throw new DedicatedRefusal("credentials")
@@ -132,66 +203,73 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       async groups() {
         return Object.values(await socket.groupFetchAllParticipating())
       },
-      async sendReply(parent, text, signal) {
-        const remaining = parent.replyBy - Date.now()
+      sendReply(parent, text, signal) {
         const valid = (): boolean => !signal.aborted && parent.replyBy > Date.now() &&
           bindOwner(socket.authState.creds.me, config.ownerJid)?.has(parent.participantJid) === true
-        if (ending || activeSend || !valid() || parent.groupJid !== config.aiGroupJid || !providerMessageId(parent.eventId)) return { kind: "refused" }
-        // Baileys quotes its PN for fromMe. Preserve the checked on-wire participant instead, including LID groups.
-        const quoted: WAMessage = {
-          key: { remoteJid: config.aiGroupJid, id: parent.eventId, participant: parent.participantJid, fromMe: false },
-          message: { conversation: parent.quotedText },
-        }
-        let prepared = false
-        activeSend = () => {
-          if (!valid()) throw new ProviderSendError()
-          prepared = true
-        }
-        // rc13 awaits more work after the patch hook. end() moves an open ws to
-        // CLOSING synchronously, and sendRawMessage checks isOpen before ws.send.
-        const cancel = (): void => { void end(new ProviderSendError()) }
-        signal.addEventListener("abort", cancel, { once: true })
-        const expiry = setTimeout(cancel, remaining)
-        try {
-          const providerId = await submit(socket, { group: config.aiGroupJid, quoted }, text)
-          return providerMessageId(providerId) ? { kind: "confirmed", providerId } : { kind: "uncertain" }
-        } catch (error) {
-          if (!(error instanceof Error)) throw error
-          return prepared ? { kind: "uncertain" } : { kind: "refused" }
-        } finally {
-          signal.removeEventListener("abort", cancel)
-          clearTimeout(expiry)
-          activeSend = undefined
-        }
+        return inTurn(async () => {
+          const owner = bindOwner(socket.authState.creds.me, config.ownerJid)
+          if (ending || !owner || !valid() || parent.groupJid !== config.aiGroupJid || !providerMessageId(parent.eventId)) return { kind: "refused" }
+          // Baileys quotes its PN for fromMe. Preserve the checked on-wire participant instead, including LID groups.
+          const quoted: WAMessage = {
+            key: { remoteJid: config.aiGroupJid, id: parent.eventId, participant: parent.participantJid, fromMe: false },
+            message: { conversation: parent.quotedText },
+          }
+          let prepared = false
+          activeSend = () => {
+            if (!valid()) throw new ProviderSendError()
+            prepared = true
+          }
+          // Baileys awaits more work after the patch hook. end() moves an open ws to
+          // CLOSING synchronously, and sendRawMessage checks isOpen before ws.send.
+          const cancel = (): void => { void end(new ProviderSendError()) }
+          signal.addEventListener("abort", cancel, { once: true })
+          const expiry = setTimeout(cancel, parent.replyBy - Date.now())
+          try {
+            const providerId = await submit(socket, { group: config.aiGroupJid, readers: owner, quoted }, text, messages)
+            return providerMessageId(providerId) ? { kind: "confirmed", providerId } : { kind: "uncertain" }
+          } catch {
+            return prepared ? { kind: "uncertain" } : { kind: "refused" }
+          } finally {
+            signal.removeEventListener("abort", cancel)
+            clearTimeout(expiry)
+            activeSend = undefined
+          }
+        })
       },
-      async sendFamily(text, signal) {
-        const family = config.family
-        const formatted = oneAiMessage(text)
-        if (ending || !family || !formatted || signal.aborted || activeSend || !bindOwner(socket.authState.creds.me, config.ownerJid)) throw new FamilyNotificationNotSubmitted()
-        activeSend = () => { throw new ProviderSendError() }
-        try {
-          const metadata = await socket.groupMetadata(family.groupJid).catch((error: unknown) => {
-            if (error instanceof Error) throw new FamilyNotificationNotSubmitted()
-            throw error
-          })
+      sendFamily(text, signal) {
+        return inTurn(async () => {
+          const family = config.family
+          const formatted = oneAiMessage(text)
+          if (ending || !family || !formatted || signal.aborted || !bindOwner(socket.authState.creds.me, config.ownerJid)) throw new FamilyNotificationNotSubmitted()
+          const metadata = await socket.groupMetadata(family.groupJid).catch(() => { throw new FamilyNotificationNotSubmitted() })
           const owner = bindOwner(socket.authState.creds.me, config.ownerJid)
           if (signal.aborted || !owner || !familyRosterMatches(metadata, family, owner)) throw new FamilyNotificationNotSubmitted()
           // The SDK must encrypt to the same freshly verified roster, not a second unverified lookup.
           familySnapshot = metadata
+          let prepared = false
           activeSend = () => {
             if (signal.aborted || !bindOwner(socket.authState.creds.me, config.ownerJid)) throw new ProviderSendError()
+            prepared = true
           }
-          return await submit(socket, { group: family.groupJid }, formatted)
-        } finally {
-          familySnapshot = undefined
-          activeSend = undefined
-        }
+          try {
+            return await submit(socket, { group: family.groupJid, readers: memberJids(metadata) }, formatted, messages)
+          } catch (error) {
+            throw prepared ? error : new FamilyNotificationNotSubmitted()
+          } finally {
+            familySnapshot = undefined
+            activeSend = undefined
+          }
+        })
       },
     }
   }
 }
 
-export type Disconnect = "transient" | "credentials" | "device-removed"
+/** The code a closed connection carries, WhatsApp's or Baileys' own. */
+export function closeCode(error: unknown): number | undefined {
+  const output = isRecord(error) ? error.output : undefined
+  if (isRecord(output) && typeof output.statusCode === "number") return output.statusCode
+}
 
 export function removedDevice(data: unknown): boolean {
   if (!isRecord(data)) return false

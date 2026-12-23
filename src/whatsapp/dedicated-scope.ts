@@ -59,6 +59,11 @@ export function familyRosterMatches(metadata: GroupMetadata, family: FamilyConfi
     (isOwner(right) && !claimsOwner(left) && left.has(family.memberJid))
 }
 
+/** Every id the members of a group go by. */
+export function memberJids(metadata: GroupMetadata): ReadonlySet<string> {
+  return new Set(metadata.participants.flatMap((participant) => [...contactAliases(participant) ?? []]))
+}
+
 /** The one member who is not the owner, by phone number where WhatsApp gives it. */
 export function otherMember(metadata: GroupMetadata, owner: BoundOwner): string | undefined {
   const others = metadata.participants.filter((participant) => ![...contactAliases(participant) ?? []].some((jid) => owner.has(jid)))
@@ -66,14 +71,20 @@ export function otherMember(metadata: GroupMetadata, owner: BoundOwner): string 
   if (other && others.length === 1) return canonicalAccountJid(other.phoneNumber) ?? canonicalAccountJid(other.id)
 }
 
+/** Baileys merges what came along with a post into it: the first post after linking, for one, brings its sender key. */
+const NOT_CONTENT = new Set(["messageContextInfo", "senderKeyDistributionMessage", "fastRatchetKeySenderKeyDistributionMessage"])
+
 function plainText(message: WAMessage["message"]): string | undefined {
   if (!message) return
-  const contentKeys = Object.keys(message).filter((key) => key !== "messageContextInfo")
+  const contentKeys = Object.keys(message).filter((key) => !NOT_CONTENT.has(key))
   if (contentKeys.length !== 1) return
+  // A group with disappearing messages wraps every post.
+  if (contentKeys[0] === "ephemeralMessage") return plainText(message.ephemeralMessage?.message)
   if (contentKeys[0] === "conversation" && typeof message.conversation === "string") return message.conversation
   if (contentKeys[0] !== "extendedTextMessage") return
+  // Only what the owner typed: a link preview's title and description come from the web page.
   const extended = message.extendedTextMessage
-  if (!extended || typeof extended.text !== "string" || extended.matchedText || extended.jpegThumbnail || extended.thumbnailDirectPath) return
+  if (!extended || typeof extended.text !== "string") return
   const context = extended.contextInfo
   if (context && (context.isForwarded || context.forwardingScore || context.quotedMessage || context.stanzaId ||
       context.participant || context.remoteJid || context.externalAdReply || context.forwardedNewsletterMessageInfo)) return

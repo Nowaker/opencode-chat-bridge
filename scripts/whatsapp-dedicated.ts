@@ -6,7 +6,7 @@ import { RelayClient } from "../src/relay/client"
 import { ReplyAttempts } from "../src/whatsapp/dedicated-attempts"
 import { DedicatedRefusal, loadDedicatedConfig } from "../src/whatsapp/dedicated-config"
 import { silenceDedicatedConsole } from "../src/whatsapp/dedicated-console"
-import { DedicatedRelay } from "../src/whatsapp/dedicated-relay"
+import { AcceptedPosts, DedicatedRelay } from "../src/whatsapp/dedicated-relay"
 import type { Provider } from "../src/whatsapp/dedicated-provider"
 import { FamilyNotificationNotSubmitted, startFamilyNotifications } from "../src/whatsapp/family-notify"
 
@@ -36,7 +36,7 @@ async function main(args: readonly string[]): Promise<number> {
   process.umask(0o077)
   const config = loadDedicatedConfig(path)
   silenceDedicatedConsole()
-  const [{ lockDedicatedAuth, loadDedicatedAuth }, { runDedicatedConnection }, { dedicatedProvider }] = await Promise.all([
+  const [{ lockDedicatedAuth, loadDedicatedAuth }, { runDedicatedConnection }, { dedicatedProvider, newestVersion }] = await Promise.all([
     import("../src/whatsapp/dedicated-auth"), import("../src/whatsapp/dedicated-connection"), import("../src/whatsapp/dedicated-provider"),
   ])
   using authLock = lockDedicatedAuth(config.authDir)
@@ -49,19 +49,18 @@ async function main(args: readonly string[]): Promise<number> {
   }
   if (config.family) preparePrivateDirectory(dirname(config.family.socketPath))
   using attempts = new ReplyAttempts(config.stateDir)
-  const settlements = new RelayClient(config.relaySocketPath)
+  const posts = new AcceptedPosts(config.aiGroupJid)
+  const relay = new RelayClient(config.relaySocketPath)
   const stop = new AbortController()
   const requestStop = (): void => stop.abort()
-  let asyncFailure = false
-  const failAsync = (): void => {
-    asyncFailure = true
-    requestStop()
-  }
+  // Everything this script starts is awaited, so this can only be a request of Baileys' own that failed. It reports a lost
+  // connection separately.
+  const strayFailure = (): void => status("library-error")
   let active: { readonly provider: Provider; readonly signal: AbortSignal } | undefined
   let notifications: ReturnType<typeof startFamilyNotifications> | undefined
   process.on("SIGINT", requestStop)
   process.on("SIGTERM", requestStop)
-  process.on("unhandledRejection", failAsync)
+  process.on("unhandledRejection", strayFailure)
   try {
     if (config.family) {
       notifications = startFamilyNotifications({
@@ -74,36 +73,34 @@ async function main(args: readonly string[]): Promise<number> {
       })
     }
     status("starting")
-    const result = await runDedicatedConnection({
+    return await runDedicatedConnection({
       route: config,
       signal: stop.signal,
       now: Date.now,
+      posts,
       status,
+      newestVersion,
       openProvider: dedicatedProvider(config, auth),
       runLive: ({ provider, signal, liveSince, owner }) => {
         active = { provider, signal }
-        const relay = new RelayClient(config.relaySocketPath, Object.assign(
+        // Only the long poll ends with the connection. A post or a receipt on its way to the relay still arrives.
+        const polling = new RelayClient(config.relaySocketPath, Object.assign(
           (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => fetch(input, {
             ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
           }),
           { preconnect: fetch.preconnect },
         ))
         return new DedicatedRelay({ scope: { route: config, owner, liveSince }, signal, sendReply: (parent, text, validity) => provider.sendReply(parent, text, validity) },
-          { relay, settlements, attempts, now: Date.now, status })
+          { posts, relay, polling, attempts, now: Date.now, status })
       },
     })
-    if (asyncFailure && result === 0) {
-      status("operational-error")
-      return 1
-    }
-    return result
   } finally {
     try {
       notifications?.stop()
     } finally {
       process.off("SIGINT", requestStop)
       process.off("SIGTERM", requestStop)
-      process.off("unhandledRejection", failAsync)
+      process.off("unhandledRejection", strayFailure)
     }
   }
 }

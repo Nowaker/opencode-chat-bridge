@@ -1,6 +1,6 @@
 import { closeSync, constants, lstatSync, readdirSync, realpathSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { BufferJSON, useMultiFileAuthState } from "baileys"
+import { BufferJSON, proto, useMultiFileAuthState } from "baileys"
 import type { AuthenticationCreds } from "baileys"
 import { isRecord, isSafeInt } from "../otp/guards"
 import { writePrivateText } from "../otp/private-files"
@@ -36,14 +36,16 @@ function keyPair(value: unknown): boolean {
 }
 
 function validateCreds(creds: AuthenticationCreds, marker: unknown, ownerJid: string): void {
-  const { account, signedPreKey } = creds
+  const { signedPreKey } = creds
+  // A saved account holds its bytes as base64 text, which Baileys reads the same way.
+  const account = proto.ADVSignedDeviceIdentity.fromObject(creds.account ?? {})
   const pn = canonicalAccountJid(creds.me?.id)
   const lid = canonicalAccountJid(creds.me?.lid)
   if (!isRecord(marker) || marker.version !== 1 || !isSafeInt(marker.pairedAt) || marker.pairedAt <= 0 || marker.pairedAt > Date.now() ||
       !isSafeInt(marker.registrationId) || marker.registrationId < 0 || marker.registrationId !== creds.registrationId ||
       !pn?.endsWith("@s.whatsapp.net") || marker.ownerJid !== pn || creds.registered !== true ||
       !keyPair(creds.noiseKey) || !keyPair(creds.signedIdentityKey) || !keyPair(signedPreKey?.keyPair) || !bytes(signedPreKey?.signature, 64) ||
-      !bytes(account?.details) || !bytes(account?.accountSignature, 64) || !bytes(account?.accountSignatureKey, 32) || !bytes(account?.deviceSignature, 64) ||
+      !bytes(account.details) || !bytes(account.accountSignature, 64) || !bytes(account.accountSignatureKey, 32) || !bytes(account.deviceSignature, 64) ||
       typeof creds.advSecretKey !== "string" || !creds.advSecretKey) {
     throw new DedicatedRefusal("credentials")
   }

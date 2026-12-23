@@ -48,7 +48,8 @@ async function main(): Promise<number> {
     process.exit(1)
   }
   process.once("uncaughtException", unexpected)
-  process.once("unhandledRejection", unexpected)
+  // Requests of Baileys' own may fail as the connection closes. The one that matters here is awaited below.
+  process.on("unhandledRejection", () => {})
   const { configureDedicated, SetupRefusal } = await import("../src/whatsapp/dedicated-setup")
   try {
     writeSync(1, `${(await configureDedicated(dir, { aiGroup, familyGroup })).join("\n")}\n`)

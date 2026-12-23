@@ -2,12 +2,13 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import type { WAMessage } from "baileys"
+import { proto } from "baileys"
+import type { WAMessage, WAMessageKey } from "baileys"
 import { RelayClient, RelayError } from "../../src/relay/client"
 import type { InboundRequest, OutboxItem } from "../../src/relay/types"
 import { ReplyAttempts } from "../../src/whatsapp/dedicated-attempts"
 import type { ReplyDisposition } from "../../src/whatsapp/dedicated-attempts"
-import { DedicatedRelay } from "../../src/whatsapp/dedicated-relay"
+import { AcceptedPosts, DedicatedRelay } from "../../src/whatsapp/dedicated-relay"
 import { bindOwner, REPLY_WINDOW_MS } from "../../src/whatsapp/dedicated-scope"
 
 const route = { ownerJid: "15550001111@s.whatsapp.net", aiGroupJid: "12000000001@g.us" }
@@ -28,53 +29,61 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "whatsapp-dedicated-test-"))
   const inbox = new Map<string, InboundRequest>()
   const sends: string[] = []
+  const statuses: string[] = []
   const settlements: { id: string; definite?: boolean; providerId?: string; uncertain?: true }[] = []
   let now = postedAt + 10
   let outcome: ReplyDisposition = { kind: "confirmed", providerId: "PROVIDER123" }
   let failAcknowledgement = false
   let waitForInvalidation: ((signal: AbortSignal) => Promise<ReplyDisposition>) | undefined
-  let attempts: ReplyAttempts | undefined
+  let attempts = new ReplyAttempts(directory)
+  let posts = new AcceptedPosts(route.aiGroupJid)
   const owner = bindOwner({ id: route.ownerJid, lid }, route.ownerJid)
   if (!owner) throw new Error("fixture owner did not bind")
 
+  /** The same process on a new connection. */
+  const reconnect = (liveSince: number): DedicatedRelay => new DedicatedRelay({
+    scope: { route, owner, liveSince }, signal: new AbortController().signal,
+    sendReply: async (parent, text, signal) => {
+      sends.push(`${parent.groupJid}/${parent.eventId}/${parent.participantJid}:${text}`)
+      return waitForInvalidation ? waitForInvalidation(signal) : outcome
+    },
+  }, {
+    posts, attempts, now: () => now, status: (status) => statuses.push(status),
+    polling: { async outbox() { return { items: [], typingRooms: [] } } },
+    relay: {
+      async inbound(request) {
+        if (inbox.has(request.eventId)) return { state: "duplicate" }
+        inbox.set(request.eventId, request)
+        return { state: "accepted" }
+      },
+      async ack(id, providerId) {
+        if (failAcknowledgement) {
+          failAcknowledgement = false
+          throw new RelayError("ack response lost")
+        }
+        settlements.push({ id, providerId })
+      },
+      async nack(id, _error, definite) { settlements.push({ id, definite }) },
+      async markUncertain(id) { settlements.push({ id, uncertain: true }) },
+    },
+  })
+
   return {
-    inbox, sends, settlements,
+    inbox, sends, statuses, settlements, reconnect,
     expire() { now = postedAt + REPLY_WINDOW_MS },
     setOutcome(disposition: ReplyDisposition) { outcome = disposition },
     loseNextAcknowledgement() { failAcknowledgement = true },
     waitForInvalidation(callback: (signal: AbortSignal) => Promise<ReplyDisposition>) { waitForInvalidation = callback },
+    invalidate(keys: readonly WAMessageKey[]) { posts.invalidate(keys) },
+    /** A new process: only what is on disk is left of the last one. */
     connect(liveSince = postedAt - 1): DedicatedRelay {
-      attempts?.[Symbol.dispose]()
+      attempts[Symbol.dispose]()
       attempts = new ReplyAttempts(directory)
-      return new DedicatedRelay({
-        scope: { route, owner, liveSince }, signal: new AbortController().signal,
-        sendReply: async (parent, text, signal) => {
-          sends.push(`${parent.groupJid}/${parent.eventId}/${parent.participantJid}:${text}`)
-          return waitForInvalidation ? waitForInvalidation(signal) : outcome
-        },
-      }, {
-        attempts, now: () => now, status: () => {}, relay: {
-          async inbound(request) {
-            if (inbox.has(request.eventId)) return { state: "duplicate" }
-            inbox.set(request.eventId, request)
-            return { state: "accepted" }
-          },
-          async outbox() { return { items: [], typingRooms: [] } },
-        }, settlements: {
-          async ack(id, providerId) {
-            if (failAcknowledgement) {
-              failAcknowledgement = false
-              throw new RelayError("ack response lost")
-            }
-            settlements.push({ id, providerId })
-          },
-          async nack(id, _error, definite) { settlements.push({ id, definite }) },
-          async markUncertain(id) { settlements.push({ id, uncertain: true }) },
-        },
-      })
+      posts = new AcceptedPosts(route.aiGroupJid)
+      return reconnect(liveSince)
     },
     [Symbol.dispose]() {
-      attempts?.[Symbol.dispose]()
+      attempts[Symbol.dispose]()
       rmSync(directory, { recursive: true })
     },
   }
@@ -93,6 +102,18 @@ describe("dedicated WhatsApp transport", () => {
     }])
     expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] ready`])
     expect(f.settlements).toEqual([{ id: "obx_reply", providerId: "PROVIDER123" }, { id: "obx_second", definite: true }])
+  })
+
+  const accepted: readonly [string, WAMessage["message"]][] = [
+    ["the first post after linking, which brings its sender key", {
+      senderKeyDistributionMessage: { groupId: route.aiGroupJid }, messageContextInfo: {}, conversation: "!oc show status" }],
+    ["a post in a group with disappearing messages", { ephemeralMessage: { message: { extendedTextMessage: { text: "!oc show status" } } } }],
+    ["a post with a link preview, as typed", { extendedTextMessage: { text: "!oc show status", title: "Page title", description: "!oc from the page" } }],
+  ]
+  test.each(accepted)("gives the relay %s", async (_name, content) => {
+    using f = fixture()
+    await f.connect().ingest({ type: "notify", messages: [{ ...message, message: content }] })
+    expect([...f.inbox.values()].map(({ text }) => text)).toEqual(["show status"])
   })
 
   const key = message.key
@@ -115,6 +136,45 @@ describe("dedicated WhatsApp transport", () => {
     expect([...f.inbox]).toEqual([])
   })
 
+  test("says that a post of the owner's went unanswered, and why, but not what it was", async () => {
+    using f = fixture()
+    await f.connect().ingest({ type: "notify", messages: [
+      { ...message, message: { conversation: "not for you" } },
+      { ...message, key: { ...key, fromMe: false } },
+      { ...message, message: undefined, messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT },
+    ] })
+    expect(f.statuses).toEqual(["post-ignored", "post-unreadable"])
+  })
+
+  test("answers a post that could not be read at first", async () => {
+    using f = fixture()
+    const transport = f.connect()
+    await transport.ingest({ type: "notify", messages: [{ ...message, message: undefined, messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT }] })
+    await transport.ingest({ type: "notify", messages: [message] })
+    await transport.deliver(reply)
+    expect(f.sends).toHaveLength(1)
+  })
+
+  test("answers a post on the connection that replaced the one it came in on, once", async () => {
+    using f = fixture()
+    await f.connect().ingest({ type: "notify", messages: [message] })
+    const replacement = f.reconnect(postedAt + 5)
+    await replacement.ingest({ type: "notify", messages: [message] })
+    await replacement.deliver(reply)
+    await replacement.deliver({ ...reply, outboxId: "obx_second" })
+    expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] ready`])
+  })
+
+  test("posts the relay's notice of a failed post in place of the reply", async () => {
+    using f = fixture()
+    const transport = f.connect()
+    await transport.ingest({ type: "notify", messages: [message] })
+    await transport.deliver({ ...reply, kind: "notice", text: "could not be answered" })
+    await transport.deliver({ ...reply, outboxId: "obx_second" })
+    expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] could not be answered`])
+    expect(f.settlements).toEqual([{ id: "obx_reply", providerId: "PROVIDER123" }, { id: "obx_second", definite: true }])
+  })
+
   test("rejects history, requested resends and anything from before the new connection fence", async () => {
     using f = fixture()
     const previous = f.connect()
@@ -126,7 +186,7 @@ describe("dedicated WhatsApp transport", () => {
 
   test.each([
     { roomId: "12000000002@g.us" }, { replyToEventId: "UNSEEN", threadRootId: "UNSEEN" }, { threadRootId: "OTHER" },
-    { kind: "notice" }, { replyBy: postedAt + REPLY_WINDOW_MS + 1 },
+    { kind: "attention" }, { replyBy: postedAt + REPLY_WINDOW_MS + 1 },
   ])("terminally discards unsafe or unbound outbox offers %o", async (override) => {
     using f = fixture()
     const transport = f.connect()
@@ -189,7 +249,7 @@ describe("dedicated WhatsApp transport", () => {
     }))
     const delivery = transport.deliver(reply)
     await started.promise
-    if (cause === "edit-or-delete") transport.invalidate([message.key])
+    if (cause === "edit-or-delete") f.invalidate([message.key])
     else await transport.ingest({ type: "notify", messages: [{ ...message, message: { conversation: "changed" } }] })
     await delivery
     expect(f.settlements).toEqual([{ id: "obx_reply", definite: true }])

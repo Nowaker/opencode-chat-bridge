@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, wri
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Boom } from "@hapi/boom"
-import { BufferJSON, DisconnectReason, initAuthCreds, makeEventBuffer } from "baileys"
+import { BufferJSON, DisconnectReason, initAuthCreds, makeEventBuffer, proto } from "baileys"
 import type { BaileysEventMap, GroupMetadata, GroupParticipant } from "baileys"
 import pino from "pino"
 import { lockDedicatedAuth } from "../../src/whatsapp/dedicated-auth"
@@ -32,7 +32,7 @@ function linkedDevice(groups: GroupMetadata[], opening: Partial<BaileysEventMap[
   const creds = initAuthCreds()
   creds.me = { id: "15550001111:4@s.whatsapp.net", lid: ownerLid }
   creds.registered = true
-  creds.account = { details: Buffer.alloc(1), accountSignature: Buffer.alloc(64), accountSignatureKey: Buffer.alloc(32), deviceSignature: Buffer.alloc(64) }
+  creds.account = proto.ADVSignedDeviceIdentity.create({ details: Buffer.alloc(1), accountSignature: Buffer.alloc(64), accountSignatureKey: Buffer.alloc(32), deviceSignature: Buffer.alloc(64) })
   writeFileSync(join(authDir, "creds.json"), JSON.stringify(creds, BufferJSON.replacer), { mode: 0o600 })
   writeFileSync(join(authDir, "dedicated-link.json"), JSON.stringify({ version: 1, pairedAt: 1, ownerJid, registrationId: creds.registrationId }), { mode: 0o600 })
 
@@ -46,7 +46,7 @@ function linkedDevice(groups: GroupMetadata[], opening: Partial<BaileysEventMap[
     setImmediate(() => ev.emit("connection.update", opening))
     const unexpected = async (): Promise<never> => { throw new Error("setup must only read the group list") }
     return {
-      ev, ws, authState: { creds: socketOptions.auth.creds }, waitForMessage: unexpected, sendMessage: unexpected, groupMetadata: unexpected,
+      ev, ws, authState: { creds: socketOptions.auth.creds }, waitForMessage: unexpected, sendMessage: unexpected, sendPresenceUpdate: unexpected, groupMetadata: unexpected,
       async groupFetchAllParticipating() { return Object.fromEntries(groups.map((item) => [item.id, item])) },
       async end() {
         closed = true
@@ -108,6 +108,11 @@ test("reports a logged-out device as such and leaves the login store alone", asy
   expect(refusal).toBeInstanceOf(SetupRefusal)
   expect(refusal).toMatchObject({ status: 3 })
   expect(existsSync(join(f.authDir, "dedicated-link.json"))).toBe(true)
+})
+
+test("names the code when WhatsApp refuses this client", async () => {
+  using f = linkedDevice([ai], { connection: "close", lastDisconnect: { error: new Boom("too old", { statusCode: 405 }), date: new Date() } })
+  await expect(configureDedicated(f.dir, names, f.openWire)).rejects.toMatchObject({ status: 2, message: "WhatsApp refused this client (code 405)." })
 })
 
 test("does not refuse group messages while the AI group is unknown, because their sender keys would be lost", async () => {

@@ -6,6 +6,7 @@ import { parseArgs } from "node:util"
 import makeWASocket, { initAuthCreds, useMultiFileAuthState } from "baileys"
 import type { AuthenticationState, SocketConfig } from "baileys"
 import baileysPackage from "baileys/package.json" with { type: "json" }
+import { silenceDedicatedConsole } from "../src/whatsapp/dedicated-console"
 import { checkFreshStore, lockFreshStore, PairingError, publishLinkedStore } from "./pair-whatsapp-store"
 import { enroll, trackKeyWrites } from "./pair-whatsapp-session"
 import type { PairingDisplay } from "./pair-whatsapp-session"
@@ -98,15 +99,15 @@ async function live(path: string, qr: boolean): Promise<void> {
   }
   const unexpected = () => fatal(new PairingError(4, "An unexpected socket/runtime failure interrupted enrollment."))
   process.once("uncaughtException", unexpected)
-  process.once("unhandledRejection", unexpected)
+  // WhatsApp closes the connection right after accepting a new device, and what Baileys was still asking for may fail then.
+  // Enrollment itself is awaited below and has a deadline.
+  process.on("unhandledRejection", () => {})
   process.on("SIGINT", interrupt)
   process.on("SIGTERM", interrupt)
   process.on("SIGHUP", interrupt)
   const timeout = setTimeout(() => controller.abort(expired), 180_000)
   const watchdog = setTimeout(() => fatal(expired), 195_000)
-  // libsignal can log whole session records directly, bypassing the Baileys logger.
-  const discard = () => undefined
-  Object.assign(console, { debug: discard, error: discard, info: discard, log: discard, trace: discard, warn: discard })
+  silenceDedicatedConsole()
   writeSync(1, "\x1b[?1049h")
   try {
     const method = qr ? { kind: "qr" } as const : { kind: "phone", number: await askPhone(controller) } as const

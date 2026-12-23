@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { proto } from "baileys"
 import type { WAMessageKey } from "baileys"
 import { isRecord, isSafeInt } from "../otp/guards"
 import { RelayError } from "../relay/client"
@@ -7,9 +8,9 @@ import { observeLiveOwner, oneAiMessage, providerMessageId, REPLY_WINDOW_MS } fr
 import type { AiParent, LiveScope, Upsert } from "./dedicated-scope"
 import type { ReplyAttempts, ReplyDisposition } from "./dedicated-attempts"
 
-type RelayPort = Pick<RelayClient, "inbound" | "outbox">
-type Settlements = Pick<RelayClient, "ack" | "nack" | "markUncertain">
-type DeliveryStatus = "inbound-error" | "outbox-error" | "relay-settlement-error" | "reply-uncertain" | "parent-capacity"
+type RelayPort = Pick<RelayClient, "inbound" | "ack" | "nack" | "markUncertain">
+type RelayPolling = Pick<RelayClient, "outbox">
+type DeliveryStatus = "inbound-error" | "outbox-error" | "relay-settlement-error" | "reply-uncertain" | "parent-capacity" | "post-ignored" | "post-unreadable"
 type RelaySession = {
   readonly scope: LiveScope
   readonly signal: AbortSignal
@@ -22,53 +23,22 @@ function outboxId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value) && value === value.trim()
 }
 
-export class DedicatedRelay {
-  private readonly parents = new Map<string, ParentEntry>()
-  private readonly invalidated = new Map<string, number>()
+/** The posts the relay took. They outlive a connection, so that an answer still finds its post after a reconnect. */
+export class AcceptedPosts {
+  readonly parents = new Map<string, ParentEntry>()
+  readonly invalidated = new Map<string, number>()
 
-  constructor(
-    private readonly session: RelaySession,
-    private readonly dependencies: { readonly relay: RelayPort; readonly settlements: Settlements; readonly attempts: ReplyAttempts; readonly now: () => number; readonly status: (status: DeliveryStatus) => void },
-  ) {}
+  constructor(private readonly groupJid: string) {}
 
-  async ingest({ type, requestId, messages }: Upsert): Promise<void> {
-    if (type !== "notify" || requestId !== undefined || this.session.signal.aborted) return
-    const { now, relay, status } = this.dependencies
-    const observedAt = now()
-    for (const [id, entry] of this.parents) if (entry.parent.replyBy <= observedAt) this.parents.delete(id)
-    for (const [id, replyBy] of this.invalidated) if (replyBy <= observedAt) this.invalidated.delete(id)
-    const requests: Promise<boolean>[] = []
-    for (const message of messages) {
-      if (this.session.signal.aborted) break
-      const observed = observeLiveOwner(message, this.session.scope, observedAt)
-      if (!observed || this.invalidated.has(observed.eventId)) continue
-      const { command } = observed
-      const previous = this.parents.get(observed.eventId)?.parent
-      if (previous) {
-        if (!command || previous.postedAt !== command.parent.postedAt || previous.quotedText !== command.parent.quotedText ||
-            previous.participantJid !== command.parent.participantJid) this.invalidate([message.key])
-        continue
-      }
-      if (!command) continue
-      const { parent, inbound } = command
-      if (this.parents.size + this.invalidated.size >= MAX_PARENTS) {
-        status("parent-capacity")
-        break
-      }
-      const accepted = relay.inbound(inbound).then((result) => result?.state === "accepted" || result?.state === "duplicate", (error: unknown) => {
-        if (!(error instanceof RelayError)) throw error
-        status("inbound-error")
-        return false
-      })
-      this.parents.set(parent.eventId, { parent, accepted, validity: new AbortController() })
-      requests.push(accepted)
-    }
-    await Promise.all(requests)
+  expire(now: number): void {
+    for (const [id, entry] of this.parents) if (entry.parent.replyBy <= now) this.parents.delete(id)
+    for (const [id, replyBy] of this.invalidated) if (replyBy <= now) this.invalidated.delete(id)
   }
 
+  /** An edited or deleted post gets no answer. */
   invalidate(keys: readonly WAMessageKey[]): void {
     for (const key of keys) {
-      if (key.remoteJid !== this.session.scope.route.aiGroupJid || !providerMessageId(key.id)) continue
+      if (key.remoteJid !== this.groupJid || !providerMessageId(key.id)) continue
       const entry = this.parents.get(key.id)
       if (!entry) continue
       entry.validity.abort()
@@ -77,21 +47,65 @@ export class DedicatedRelay {
     }
   }
 
-  clearParents(): void {
+  clear(): void {
     for (const [id, entry] of this.parents) {
       entry.validity.abort()
       this.invalidated.set(id, entry.parent.replyBy)
     }
     this.parents.clear()
   }
+}
+
+export class DedicatedRelay {
+  constructor(
+    private readonly session: RelaySession,
+    private readonly dependencies: { readonly posts: AcceptedPosts; readonly relay: RelayPort; readonly polling: RelayPolling; readonly attempts: ReplyAttempts; readonly now: () => number; readonly status: (status: DeliveryStatus) => void },
+  ) {}
+
+  async ingest({ type, requestId, messages }: Upsert): Promise<void> {
+    if (type !== "notify" || requestId !== undefined || this.session.signal.aborted) return
+    const { now, posts, relay, status } = this.dependencies
+    const observedAt = now()
+    posts.expire(observedAt)
+    const requests: Promise<boolean>[] = []
+    for (const message of messages) {
+      if (this.session.signal.aborted) break
+      const observed = observeLiveOwner(message, this.session.scope, observedAt)
+      if (!observed || posts.invalidated.has(observed.eventId)) continue
+      const { command } = observed
+      const previous = posts.parents.get(observed.eventId)?.parent
+      if (previous) {
+        if (!command || previous.postedAt !== command.parent.postedAt || previous.quotedText !== command.parent.quotedText ||
+            previous.participantJid !== command.parent.participantJid) posts.invalidate([message.key])
+        continue
+      }
+      if (!command) {
+        status(message.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT ? "post-unreadable" : "post-ignored")
+        continue
+      }
+      const { parent, inbound } = command
+      if (posts.parents.size + posts.invalidated.size >= MAX_PARENTS) {
+        status("parent-capacity")
+        break
+      }
+      const accepted = relay.inbound(inbound).then((result) => result?.state === "accepted" || result?.state === "duplicate", (error: unknown) => {
+        if (!(error instanceof RelayError)) throw error
+        status("inbound-error")
+        return false
+      })
+      posts.parents.set(parent.eventId, { parent, accepted, validity: new AbortController() })
+      requests.push(accepted)
+    }
+    await Promise.all(requests)
+  }
 
   private async settle(id: string, disposition: ReplyDisposition = { kind: "refused" }): Promise<void> {
-    const { settlements, status } = this.dependencies
+    const { relay, status } = this.dependencies
     try {
       switch (disposition.kind) {
-        case "confirmed": await settlements.ack(id, disposition.providerId); break
-        case "refused": await settlements.nack(id, "dedicated transport refused before submission", true); break
-        case "uncertain": await settlements.markUncertain(id); break
+        case "confirmed": await relay.ack(id, disposition.providerId); break
+        case "refused": await relay.nack(id, "dedicated transport refused before submission", true); break
+        case "uncertain": await relay.markUncertain(id); break
         default: disposition satisfies never
       }
     } catch (error) {
@@ -104,8 +118,9 @@ export class DedicatedRelay {
     if (!isRecord(value) || !outboxId(value.outboxId)) return
     const { outboxId: id, roomId, replyToEventId, threadRootId, replyBy, kind, text } = value
     const { scope, signal, sendReply } = this.session
-    const { attempts, now, status } = this.dependencies
-    if (kind !== "reply" || roomId !== scope.route.aiGroupJid || !providerMessageId(replyToEventId) ||
+    const { attempts, now, posts, status } = this.dependencies
+    // A notice is the relay's own word that a post failed for good. It takes the place of the reply.
+    if ((kind !== "reply" && kind !== "notice") || roomId !== scope.route.aiGroupJid || !providerMessageId(replyToEventId) ||
         threadRootId !== replyToEventId || !isSafeInt(replyBy) || typeof text !== "string") return this.settle(id)
     const formatted = oneAiMessage(text)
     if (!formatted) return this.settle(id)
@@ -113,8 +128,8 @@ export class DedicatedRelay {
     const prior = attempts.prior(roomId, replyToEventId)
     if (prior) return this.settle(id, prior.outbox === fingerprint ? prior.disposition : undefined)
 
-    const entry = this.parents.get(replyToEventId)
-    if (!entry || !(await entry.accepted) || this.parents.get(replyToEventId) !== entry || signal.aborted ||
+    const entry = posts.parents.get(replyToEventId)
+    if (!entry || !(await entry.accepted) || posts.parents.get(replyToEventId) !== entry || signal.aborted ||
         entry.parent.replyBy !== replyBy || replyBy <= now() || replyBy - now() > REPLY_WINDOW_MS) return this.settle(id)
     if (!attempts.reserve(roomId, replyToEventId, fingerprint)) return this.settle(id)
     const disposition = await sendReply(entry.parent, formatted, AbortSignal.any([signal, entry.validity.signal]))
@@ -125,10 +140,10 @@ export class DedicatedRelay {
 
   async poll(): Promise<void> {
     const { signal } = this.session
-    const { relay, status } = this.dependencies
+    const { polling, status } = this.dependencies
     while (!signal.aborted) {
       try {
-        const response = await relay.outbox("whatsapp", 5_000)
+        const response = await polling.outbox("whatsapp", 5_000)
         if (!Array.isArray(response?.items)) throw new RelayError("invalid outbox envelope")
         if (response.items.length === 0 && !signal.aborted) await Bun.sleep(250)
         for (const item of response.items) {

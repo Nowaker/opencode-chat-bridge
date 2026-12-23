@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { Boom } from "@hapi/boom"
 import { DisconnectReason, initAuthCreds, useMultiFileAuthState } from "baileys"
 import type { AuthenticationCreds } from "baileys"
 import { enroll, trackKeyWrites } from "../../scripts/pair-whatsapp-session"
@@ -101,13 +102,28 @@ test("failed credential write does not overwrite bytes or publish a release mark
 test("an SDK key-store write rejection marks enrollment failed even if the SDK catches it", async () => {
   using _lock = lockFreshStore(path)
   const { state } = await useMultiFileAuthState(path)
-  mkdirSync(join(path, "lid-mapping-fixture.json"))
   const controller = new AbortController()
   const { keys, seal } = trackKeyWrites(state.keys, controller)
 
-  await expect(Promise.resolve(keys.set({ "lid-mapping": { fixture: "12345" } }))).rejects.toMatchObject({ status: 5 })
+  chmodSync(path, 0o500)
+  try {
+    await expect(Promise.resolve(keys.set({ "lid-mapping": { fixture: "12345" } }))).rejects.toMatchObject({ status: 5 })
+  } finally {
+    chmodSync(path, 0o700)
+  }
   await seal()
   expect(controller.signal.reason).toMatchObject({ status: 5 })
+})
+
+test("a refused phone-code request says what WhatsApp answered", async () => {
+  using _lock = lockFreshStore(path)
+  const { state } = await useMultiFileAuthState(path)
+  const ev = new EventEmitter()
+  queueMicrotask(() => ev.emit("connection.update", { qr: "fixture" }))
+  await expect(enroll({
+    auth: state, method: { kind: "phone", number: "15550100420" }, show() {}, signal: AbortSignal.timeout(1000),
+    connect: () => ({ ev, async requestPairingCode() { throw new Boom("rate-overlimit", { data: 429 }) }, async end() {} }),
+  })).rejects.toMatchObject({ status: 4, message: expect.stringContaining("(code 429)") })
 })
 
 test("phone mode displays a single code, then requires authenticated open after restartRequired", async () => {

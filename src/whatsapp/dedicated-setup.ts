@@ -6,7 +6,7 @@ import { linkedAccount, loadDedicatedAuth, lockDedicatedAuth } from "./dedicated
 import { DedicatedRefusal, parseConfig } from "./dedicated-config"
 import type { DedicatedConfig } from "./dedicated-config"
 import { disconnect } from "./dedicated-connection"
-import { dedicatedProvider } from "./dedicated-provider"
+import { closeCode, dedicatedProvider } from "./dedicated-provider"
 import type { OpenWire, Provider } from "./dedicated-provider"
 import { bindOwner, familyRosterMatches, otherMember } from "./dedicated-scope"
 import type { BoundOwner } from "./dedicated-scope"
@@ -58,7 +58,8 @@ async function readGroups(provider: Provider): Promise<GroupMetadata[]> {
     if (connection !== "close") return
     const reason = disconnect(lastDisconnect?.error)
     online.reject(reason === "device-removed" ? new SetupRefusal("WhatsApp logged this device out. Link it again.", 3)
-      : reason === "transient" ? new SetupRefusal("WhatsApp closed the connection. Try again.", 1) : new DedicatedRefusal("credentials"))
+      : reason === "transient" ? new SetupRefusal("WhatsApp closed the connection. Try again.", 1)
+      : reason === "refused" || reason === "outdated" ? new SetupRefusal(`WhatsApp refused this client (code ${closeCode(lastDisconnect?.error)}).`) : new DedicatedRefusal("credentials"))
   }
   const timeout = setTimeout(() => online.reject(new SetupRefusal("WhatsApp did not answer in time. Try again.", 1)), CONNECT_TIMEOUT_MS)
   provider.ev.on("connection.update", update)
