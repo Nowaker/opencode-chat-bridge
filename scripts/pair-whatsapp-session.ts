@@ -1,0 +1,138 @@
+import { DisconnectReason } from "baileys"
+import type { AuthenticationState, ConnectionState, SignalKeyStore } from "baileys"
+import { linkedOwner, PairingError } from "./pair-whatsapp-store"
+
+type PairingMethod = { readonly kind: "phone"; readonly number: string } | { readonly kind: "qr" }
+export type PairingDisplay =
+  | { readonly kind: "waiting" | "reconnecting" | "verifying" }
+  | { readonly kind: "code" | "qr"; readonly value: string }
+
+export interface PairingSocket {
+  readonly ev: {
+    on(event: "connection.update", listener: (update: Partial<ConnectionState>) => void): void
+    off(event: "connection.update", listener: (update: Partial<ConnectionState>) => void): void
+  }
+  requestPairingCode(number: string): Promise<string>
+  end(error: undefined): Promise<void>
+}
+
+type Attempt = {
+  readonly socket: PairingSocket
+  readonly method: PairingMethod | undefined
+  readonly authenticated: () => boolean
+  readonly show: (display: PairingDisplay) => void
+  readonly signal: AbortSignal
+}
+
+function runAttempt({ socket, method, authenticated, show, signal }: Attempt): Promise<"open" | "restart"> {
+  return new Promise((resolve, reject) => {
+    let active = true
+    let requested = false
+    let newLogin = false
+    function finish(result: "open" | "restart" | PairingError): void {
+      if (!active) return
+      active = false
+      socket.ev.off("connection.update", update)
+      signal.removeEventListener("abort", abort)
+      if (result instanceof PairingError) reject(result)
+      else resolve(result)
+    }
+    function abort(): void {
+      finish(signal.reason instanceof PairingError ? signal.reason : new PairingError(124, "Pairing timed out."))
+    }
+    function update(event: Partial<ConnectionState>): void {
+      try {
+        if (event.connection === "close") {
+          const error = event.lastDisconnect?.error
+          const output = error && "output" in error ? error.output : undefined
+          const status = typeof output === "object" && output && "statusCode" in output ? output.statusCode : undefined
+          if (status === DisconnectReason.restartRequired && authenticated()) finish("restart")
+          else if (status === DisconnectReason.loggedOut) finish(new PairingError(4, "WhatsApp rejected or logged out the socket."))
+          else finish(new PairingError(4, "WhatsApp disconnected before enrollment could be verified."))
+        } else if (event.connection === "open") {
+          if (authenticated()) finish("open")
+          else finish(new PairingError(4, "Socket opened without a verified linked-device identity."))
+        } else if (event.isNewLogin) {
+          newLogin = true
+          show({ kind: "verifying" })
+        } else if (event.qr && !newLogin && method) {
+          if (method.kind === "qr") show({ kind: "qr", value: event.qr })
+          else if (!requested) {
+            // The first upstream QR means the registration handshake is ready. Do not show it in phone mode.
+            requested = true
+            void socket.requestPairingCode(method.number).then((value) => {
+              if (!active || newLogin) return
+              if (!/^[A-Z0-9]{8}$/.test(value)) throw new PairingError(4, "WhatsApp returned no usable pairing code.")
+              show({ kind: "code", value })
+            }).catch(() => finish(new PairingError(4, "Phone-code request failed. The --qr option uses a separate attempt.")))
+          }
+        } else if (event.qr && !method) {
+          finish(new PairingError(4, "WhatsApp requested new enrollment after the linked device restarted."))
+        }
+      } catch { // no-excuse-ok: catch - never expose a provider error or challenge value
+        finish(new PairingError(4, "Pairing update could not be processed."))
+      }
+    }
+    socket.ev.on("connection.update", update)
+    signal.addEventListener("abort", abort, { once: true })
+    if (signal.aborted) abort()
+  })
+}
+
+export function trackKeyWrites(keys: SignalKeyStore, controller: AbortController) {
+  const pending = new Set<Promise<void>>()
+  let sealed = false
+  const tracked: SignalKeyStore = {
+    get: keys.get,
+    async set(data) {
+      if (sealed) throw new PairingError(5, "Auth writes were closed before a late key update.")
+      const write = Promise.resolve().then(() => keys.set(data))
+      pending.add(write)
+      try {
+        await write
+      } catch { // no-excuse-ok: catch - storage failures abort even if Baileys handles the rejection
+        const failure = new PairingError(5, "Baileys could not save authentication keys.")
+        controller.abort(failure)
+        throw failure
+      } finally {
+        pending.delete(write)
+      }
+    },
+  }
+  return {
+    keys: tracked,
+    async seal() {
+      sealed = true
+      await Promise.allSettled(pending)
+    },
+  }
+}
+
+export async function enroll(options: {
+  readonly auth: AuthenticationState
+  readonly method: PairingMethod
+  readonly connect: (auth: AuthenticationState) => PairingSocket
+  readonly show: (display: PairingDisplay) => void
+  readonly signal: AbortSignal
+}): Promise<void> {
+  const { auth, method, connect, show, signal } = options
+  const authenticated = () => {
+    const owner = linkedOwner(auth.creds)
+    return owner !== undefined && (method.kind === "qr" || owner === `${method.number}@s.whatsapp.net`)
+  }
+  const attempt = async (selected?: PairingMethod) => {
+    signal.throwIfAborted()
+    const socket = connect(auth)
+    try {
+      return await runAttempt({ socket, method: selected, authenticated, show, signal })
+    } finally {
+      try { show({ kind: "verifying" }) }
+      finally { await socket.end(undefined) }
+    }
+  }
+  if (await attempt(method) === "restart") {
+    show({ kind: "reconnecting" })
+    if (await attempt() !== "open") throw new PairingError(4, "WhatsApp requested more than one enrollment restart.")
+  }
+  signal.throwIfAborted()
+}

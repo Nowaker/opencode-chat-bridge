@@ -339,7 +339,7 @@ something to create. The path is configuration, never a literal in source.
 - Voice notes: the Matrix and Slack connectors download the owner's audio (decrypting it in an encrypted room with the connector's own device) and hand the bytes to the relay over the same socket (`POST /v1/voice`); the relay transcribes them on the host with whisper.cpp and relays the transcript as a typed message. The audio leaves the container only for the socket.
 - A message posted before the relay registered its session is ignored, and so is an untriggered thread reply in a thread the relay does not serve.
 - `createACPClient` throws in relay mode, so no code path can start an agent in the container, and the entrypoint skips the opencode download.
-- Of the connectors, Matrix and Slack speak relay mode. The relay's `whatsapp` route needs no connector (opencode-tools `_lib/vibeterm-channels/whatsapp-native.ts`):
+- The relay's `whatsapp` route can use its native desktop driver (opencode-tools `_lib/vibeterm-channels/whatsapp-native.ts`) or the dedicated connector below. The native driver needs no external connector:
   - It reads the WhatsApp desktop app's event journal through that app's own client module.
   - It answers through the app's reply-only grant: one `[AI] ` reply per fresh owner message, within 10 minutes.
   - It never logs in, pairs or holds a WhatsApp credential.
@@ -379,6 +379,14 @@ something to create. The path is configuration, never a literal in source.
   - A notification takes the earlier of its message time and its arrival minus its age, so phone clock error can only make it look older.
   - `SECURITY.md`, "OTP Broker", states what this can and cannot prove.
 - This is the fork's own code, not proposed upstream.
+
+## 12. Dedicated WhatsApp linked device
+
+The optional `scripts/whatsapp-dedicated.ts` runner uses Baileys as a separately linked device, with no local agent and no Nativefier or legacy auth import. `scripts/pair-whatsapp.ts --check --auth-dir ABSOLUTE_PATH` checks readiness without connecting; the live command requires a private foreground terminal. Pairing and running share a permanent exclusive lock. Use a fresh private directory named `whatsapp-linked-auth`; neither command accepts unverified credentials from another mode.
+
+With the host relay's WhatsApp route set to `transport: "external"`, and its `whatsappConnectorSocketPath` naming a host-only socket apart from the one the Matrix and Slack containers mount, the runner accepts only live `!oc` text from the bound owner in the pinned AI group. Replies quote the validated parent, carry `[AI] `, and must fit its original ten-minute window. A durable reservation forbids a second submission after an uncertain result. A provider logout exits with status 3; the service must not automatically restart revoked credentials.
+
+Optional family notifications are send-only and require a different pinned group and a fresh exact two-member roster match. `scripts/whatsapp-notify.ts --idempotency-key STABLE_KEY [--link HTTPS_URL]` takes text on stdin and calls a private Unix socket. The same key and normalized message returns the prior receipt or retries only a proven pre-submission refusal; changed content conflicts. `unknown` and `indeterminate` are not reasons to use a new key. A positive server acknowledgement is not proof of recipient delivery. The notification group never supplies prompts or read receipts. This does not authorize use of other chats or provider-history collection.
 
 ## Not implemented, deliberately
 
