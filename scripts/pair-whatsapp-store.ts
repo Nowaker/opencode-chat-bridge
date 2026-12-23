@@ -1,6 +1,6 @@
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync,
-  openSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync,
+  openSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs"
 import { basename, dirname, isAbsolute, join, normalize } from "node:path"
 import { BufferJSON } from "baileys"
@@ -30,19 +30,21 @@ function checkLocation(path: string): void {
   }
 }
 
-function checkEmpty(path: string, create: boolean): void {
-  let info = lstatSync(path, { throwIfNoEntry: false })
-  if (!info && create) {
-    mkdirSync(path, { mode: 0o700 })
-    info = lstatSync(path)
+function checkFresh(path: string, create: boolean): void {
+  const info = lstatSync(path, { throwIfNoEntry: false })
+  if (info) {
+    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) {
+      throw new PairingError(3, "The auth directory must be an owned, non-symlink directory with mode 0700.")
+    }
+    const files = readdirSync(path)
+    if (files.includes("creds.json")) {
+      throw new PairingError(3, "The auth directory already holds a login. This command never opens or replaces one.")
+    }
+    if (files.length === 0 || !create) return
+    // The keys of an attempt that failed after the phone had accepted it. Its login was never saved, so they are of no use.
+    renameSync(path, `${path}.failed-${Date.now()}`)
   }
-  if (!info) return
-  if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) {
-    throw new PairingError(3, "The auth directory must be an owned, non-symlink directory with mode 0700.")
-  }
-  if (readdirSync(path).length > 0) {
-    throw new PairingError(3, "The auth directory is not empty. Existing credentials and partial enrollments are never opened or reused.")
-  }
+  if (create) mkdirSync(path, { mode: 0o700 })
 }
 
 function verifyPrivateFile(fd: number): void {
@@ -72,7 +74,7 @@ export function checkFreshStore(path: string): void {
   checkLocation(path)
   const fd = acquireLock(path, false)
   try {
-    checkEmpty(path, false)
+    checkFresh(path, false)
   } finally {
     if (fd !== undefined) closeSync(fd)
   }
@@ -83,7 +85,7 @@ export function lockFreshStore(path: string): Disposable {
   const fd = acquireLock(path, true)
   if (fd === undefined) throw new PairingError(3, "Could not open the dedicated auth lock.")
   try {
-    checkEmpty(path, true)
+    checkFresh(path, true)
     return { [Symbol.dispose]: () => closeSync(fd) }
   } catch (error) {
     closeSync(fd)

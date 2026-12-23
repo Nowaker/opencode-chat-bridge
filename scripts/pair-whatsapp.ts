@@ -4,12 +4,12 @@ import { createInterface } from "node:readline/promises"
 import { Writable } from "node:stream"
 import { parseArgs } from "node:util"
 import makeWASocket, { initAuthCreds, useMultiFileAuthState } from "baileys"
-import type { AuthenticationState, SocketConfig, WAVersion } from "baileys"
+import type { AuthenticationCreds, AuthenticationState, SocketConfig, WAVersion } from "baileys"
 import baileysPackage from "baileys/package.json" with { type: "json" }
 import { dependencies } from "../package.json" with { type: "json" }
 import { silenceDedicatedConsole } from "../src/whatsapp/dedicated-console"
 import { newestVersion } from "../src/whatsapp/dedicated-provider"
-import { checkFreshStore, lockFreshStore, PairingError, publishLinkedStore } from "./pair-whatsapp-store"
+import { checkFreshStore, linkedOwner, lockFreshStore, PairingError, publishLinkedStore } from "./pair-whatsapp-store"
 import { enroll, trackKeyWrites } from "./pair-whatsapp-session"
 import type { PairingDisplay } from "./pair-whatsapp-session"
 
@@ -86,6 +86,11 @@ function requirePrivateTerminal(): void {
   }
 }
 
+/** Only fixed operator messages cross the CLI boundary. */
+function pairingError(error: unknown): PairingError {
+  return error instanceof PairingError ? error : new PairingError(4, "Pairing could not finish; private provider details are suppressed.")
+}
+
 async function live(path: string, qr: boolean): Promise<void> {
   requirePrivateTerminal()
   process.umask(0o077)
@@ -111,10 +116,12 @@ async function live(path: string, qr: boolean): Promise<void> {
   const watchdog = setTimeout(() => fatal(expired), 195_000)
   silenceDedicatedConsole()
   writeSync(1, "\x1b[?1049h")
+  let creds: AuthenticationCreds | undefined
   try {
     const method = qr ? { kind: "qr" } as const : { kind: "phone", number: await askPhone(controller) } as const
     showPairing({ kind: "waiting" })
     const { state } = await useMultiFileAuthState(path)
+    creds = state.creds
     const writes = trackKeyWrites(state.keys, controller)
     try {
       await enroll({ auth: { creds: state.creds, keys: writes.keys }, method, connect, newestVersion, show: showPairing, signal })
@@ -123,14 +130,15 @@ async function live(path: string, qr: boolean): Promise<void> {
     }
     signal.throwIfAborted()
     try {
-      publishLinkedStore(path, state.creds, signal)
+      publishLinkedStore(path, creds, signal)
     } catch (error) { // no-excuse-ok: catch - filesystem details are not part of the terminal output contract
       if (error instanceof PairingError) throw error
       throw new PairingError(5, "Could not persist and verify the linked auth store.")
     }
   } catch (error) { // no-excuse-ok: catch - translate interrupted prompts without showing private input
-    if (signal.aborted) throw signal.reason
-    throw error
+    const { status, message } = pairingError(signal.aborted ? signal.reason : error)
+    throw new PairingError(status, creds && linkedOwner(creds)
+      ? `${message}\nThe phone had already accepted the new device, but it will not work. Remove it under Linked devices, then run this command again.` : message)
   } finally {
     writeSync(1, `${screenClear}\x1b[?1049l`)
     clearTimeout(timeout)
@@ -187,8 +195,8 @@ async function main(): Promise<void> {
 try {
   await main()
   process.exit(0)
-} catch (error) { // no-excuse-ok: catch - only fixed operator messages cross the CLI boundary
-  const failure = error instanceof PairingError ? error : new PairingError(4, "Pairing could not finish; private provider details are suppressed.")
-  writeSync(2, `${failure.message}\n`)
-  process.exit(failure.status)
+} catch (error) {
+  const { status, message } = pairingError(error)
+  writeSync(2, `${message}\n`)
+  process.exit(status)
 }

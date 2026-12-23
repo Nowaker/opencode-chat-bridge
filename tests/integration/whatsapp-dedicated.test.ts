@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_CONNECTION_CONFIG } from "baileys"
-import type { BinaryNode } from "baileys"
+import type { BinaryNode, proto } from "baileys"
 import type { InboundRequest, OutboxItem } from "../../src/relay/types"
 import { fakeWhatsApp, Log } from "../support/fake-whatsapp"
 import type { Group } from "../support/fake-whatsapp"
@@ -58,11 +58,10 @@ function fakeRelay(directory: string) {
   }
 }
 
-/** A runtime folder whose device was linked and set up with the real tools. */
-async function linkedBridge(refusal: (revision: number | null | undefined) => string | undefined = () => undefined) {
+/** A runtime folder and the real tools to use it with. */
+async function emptyBridge() {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "wab-"))
   const whatsapp = await fakeWhatsApp(owner, [member], [ai, family], { revision: NEWEST_REVISION })
-  whatsapp.refuseLogins(({ userAgent }) => refusal(userAgent?.appVersion?.tertiary))
   const relay = fakeRelay(join(directory, "whatsapp-relay"))
   const running = new Set<Bun.Subprocess>()
   const command = (script: string, ...args: string[]): string[] =>
@@ -73,23 +72,27 @@ async function linkedBridge(refusal: (revision: number | null | undefined) => st
     return child
   }
 
-  let screen = ""
-  const drawn = new Log<string>()
-  const linking = track(Bun.spawn(command("pair-whatsapp.ts", "--auth-dir", join(directory, "whatsapp-linked-auth")), {
-    env, terminal: { cols: 100, rows: 40, data: (_terminal, data) => drawn.add(screen += Buffer.from(data).toString()) },
-  }))
-  await drawn.first((text) => text.includes("phone number"))
-  linking.terminal?.write(`${owner.pn}\r`)
-  const code = /([A-Z0-9]{4})-([A-Z0-9]{4})/.exec(await drawn.first((text) => /[A-Z0-9]{4}-[A-Z0-9]{4}/.test(text)))
-  await whatsapp.typeCode(`${code?.[1]}${code?.[2]}`)
-  expect({ exit: await linking.exited, shown: (await drawn.first((text) => text.includes("verified"))).includes("Linked and verified") }).toEqual({ exit: 0, shown: true })
-  expect(screen).not.toContain(owner.pn)
-
-  const setup = track(Bun.spawn(command("whatsapp-configure.ts", "--dir", directory, "--ai-group", ai.subject, "--family-group", family.subject), { env, stderr: "inherit" }))
-  expect({ exit: await setup.exited, output: await new Response(setup.stdout).text() }).toEqual({ exit: 0, output: expect.stringContaining("Family group \"Family notes\": you and one other person.") })
-
   return {
     whatsapp, relay,
+    /** What the owner does: type the number into the tool and its code into the phone. Returns once the tool has said this. */
+    async link(outcome: string): Promise<number> {
+      let screen = ""
+      const drawn = new Log<string>()
+      const linking = track(Bun.spawn(command("pair-whatsapp.ts", "--auth-dir", join(directory, "whatsapp-linked-auth")), {
+        env, terminal: { cols: 100, rows: 40, data: (_terminal, data) => drawn.add(screen += Buffer.from(data).toString()) },
+      }))
+      await drawn.first((text) => text.includes("phone number"))
+      linking.terminal?.write(`${owner.pn}\r`)
+      const code = /([A-Z0-9]{4})-([A-Z0-9]{4})/.exec(await drawn.first((text) => /[A-Z0-9]{4}-[A-Z0-9]{4}/.test(text)))
+      await whatsapp.typeCode(`${code?.[1]}${code?.[2]}`)
+      await drawn.first((text) => text.includes(outcome))
+      expect(screen).not.toContain(owner.pn)
+      return linking.exited
+    },
+    async configure() {
+      const setup = track(Bun.spawn(command("whatsapp-configure.ts", "--dir", directory, "--ai-group", ai.subject, "--family-group", family.subject), { env, stderr: "inherit" }))
+      return { exit: await setup.exited, output: await new Response(setup.stdout).text() }
+    },
     /** What the device sent to a chat, in order. */
     sent: (): BinaryNode["attrs"][] => whatsapp.received.all.filter(({ tag }) => tag === "message").map(({ attrs }) => attrs),
     async connect() {
@@ -114,7 +117,24 @@ async function linkedBridge(refusal: (revision: number | null | undefined) => st
   }
 }
 
+/** One whose device is linked and set up. */
+async function linkedBridge(refusal: (login: proto.IClientPayload) => string | undefined = () => undefined) {
+  const bridge = await emptyBridge()
+  bridge.whatsapp.refuseLogins(refusal)
+  expect(await bridge.link("Linked and verified")).toBe(0)
+  expect(await bridge.configure()).toEqual({ exit: 0, output: expect.stringContaining("Family group \"Family notes\": you and one other person.") })
+  return bridge
+}
+
 const text = (message: { extendedTextMessage?: { text?: string | null } | null }): string | null | undefined => message.extendedTextMessage?.text
+
+test("a link that fails after the phone accepted it says what to do, and the same command works the next time", async () => {
+  await using bridge = await emptyBridge()
+  let failures = 1
+  bridge.whatsapp.refuseLogins(({ username }) => username && failures-- > 0 ? "503" : undefined)
+  expect(await bridge.link("Remove it under Linked devices, then run this command again.")).toBe(4)
+  expect(await bridge.link("Linked and verified")).toBe(0)
+}, 60_000)
 
 test("a freshly linked device answers the owner's first post once, in place, and stays offline", async () => {
   await using bridge = await linkedBridge()
@@ -203,7 +223,7 @@ test("a post keeps its answer through a dropped connection and a failed request 
 }, 60_000)
 
 test("linking, setup and connector each replace a version WhatsApp no longer takes; any other refusal and a removed device end the connector", async () => {
-  await using bridge = await linkedBridge((revision) => revision === NEWEST_REVISION ? undefined : "405")
+  await using bridge = await linkedBridge(({ userAgent }) => userAgent?.appVersion?.tertiary === NEWEST_REVISION ? undefined : "405")
   const { whatsapp } = bridge
   const connector = await bridge.connect()
   await connector.online()

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { Boom } from "@hapi/boom"
 import { DisconnectReason, initAuthCreds, useMultiFileAuthState } from "baileys"
@@ -50,7 +50,20 @@ test("readiness refuses registered or redirected auth without reading or changin
   const result = cli("--check")
   expect(result.exitCode).toBe(3)
   expect(`${result.stdout}${result.stderr}`).not.toContain("must-not-escape")
+  expect(() => lockFreshStore(path)).toThrow("already holds a login")
   expect(readFileSync(join(path, "creds.json"), "utf8")).toBe(contents)
+})
+
+test("a new attempt sets aside the keys a failed one left behind", () => {
+  mkdirSync(path, { mode: 0o700 })
+  writeFileSync(join(path, "pre-key-1.json"), "{}", { mode: 0o600 })
+  expect(cli("--check").exitCode).toBe(0)
+  expect(readdirSync(path)).toEqual(["pre-key-1.json"])
+
+  using _lock = lockFreshStore(path)
+  expect(readdirSync(path)).toEqual([])
+  const aside = readdirSync(dirname(path)).find((name) => name.startsWith("whatsapp-linked-auth.failed-"))
+  expect(readdirSync(join(dirname(path), aside ?? "nothing set aside"))).toEqual(["pre-key-1.json"])
 })
 
 function authenticate(creds: AuthenticationCreds): void {
