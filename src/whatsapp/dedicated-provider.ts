@@ -13,22 +13,25 @@ const silentLogger: SocketConfig["logger"] = {
   trace() {}, debug() {}, info() {}, warn() {}, error() {},
 }
 
+/** Without `aiGroupJid` the connection can only look: nothing it can send has a target. */
+export type ProviderScope = Pick<DedicatedConfig, "ownerJid" | "family"> & { readonly aiGroupJid?: string }
 export type ProviderFactory = () => Provider
 export interface Provider {
   readonly ev: Pick<BaileysEventEmitter, "on" | "off">
   readonly user: Contact | undefined
   close(): Promise<void>
+  groups(): Promise<GroupMetadata[]>
   sendReply(parent: AiParent, text: string, signal: AbortSignal): Promise<ReplyDisposition>
   sendFamily(text: string, signal: AbortSignal): Promise<string>
 }
 
 type BaileysSocket = ReturnType<typeof makeWASocket>
-type WireSocket = Pick<BaileysSocket, "ev" | "end" | "groupMetadata" | "sendMessage"> & {
+type WireSocket = Pick<BaileysSocket, "ev" | "end" | "groupFetchAllParticipating" | "groupMetadata" | "sendMessage"> & {
   readonly authState: Pick<AuthenticationState, "creds">
   readonly ws: { readonly isClosed: boolean; once(event: "close", callback: () => void): unknown }
   readonly waitForMessage: (id: string, timeoutMs: number) => Promise<BinaryNode | undefined>
 }
-type OpenWire = (options: Parameters<typeof makeWASocket>[0]) => WireSocket
+export type OpenWire = (options: Parameters<typeof makeWASocket>[0]) => WireSocket
 type Auth = { readonly state: AuthenticationState; readonly saveCreds: () => Promise<void> }
 
 export class ProviderSendError extends Error {
@@ -51,7 +54,7 @@ async function submit(socket: WireSocket, target: { readonly group: string; read
   return id
 }
 
-export function dedicatedProvider(config: DedicatedConfig, auth: Auth, openWire: OpenWire = makeWASocket): ProviderFactory {
+export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: OpenWire = makeWASocket): ProviderFactory {
   return () => {
     let authClosed = false
     let authFailed = false
@@ -81,7 +84,10 @@ export function dedicatedProvider(config: DedicatedConfig, auth: Auth, openWire:
       shouldIgnoreJid: (jid) => {
         const canonical = canonicalAccountJid(jid)
         const self = bindOwner(auth.state.creds.me, config.ownerJid)
-        return jid !== config.aiGroupJid && !(canonical && self?.has(canonical))
+        // An ignored group message is refused unread, and the sender's group key inside it is lost for good.
+        // Until the AI group is known, any group may be the one.
+        const group = config.aiGroupJid === undefined ? jid.endsWith("@g.us") : jid === config.aiGroupJid
+        return !group && !(canonical && self?.has(canonical))
       },
       fireInitQueries: false,
       emitOwnEvents: false,
@@ -122,6 +128,9 @@ export function dedicatedProvider(config: DedicatedConfig, auth: Auth, openWire:
         authClosed = true
         await Promise.allSettled([...pendingAuth])
         if (authFailed) throw new DedicatedRefusal("credentials")
+      },
+      async groups() {
+        return Object.values(await socket.groupFetchAllParticipating())
       },
       async sendReply(parent, text, signal) {
         const remaining = parent.replyBy - Date.now()

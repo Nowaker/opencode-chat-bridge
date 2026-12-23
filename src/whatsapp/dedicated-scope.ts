@@ -59,6 +59,13 @@ export function familyRosterMatches(metadata: GroupMetadata, family: FamilyConfi
     (isOwner(right) && !claimsOwner(left) && left.has(family.memberJid))
 }
 
+/** The one member who is not the owner, by phone number where WhatsApp gives it. */
+export function otherMember(metadata: GroupMetadata, owner: BoundOwner): string | undefined {
+  const others = metadata.participants.filter((participant) => ![...contactAliases(participant) ?? []].some((jid) => owner.has(jid)))
+  const [other] = others
+  if (other && others.length === 1) return canonicalAccountJid(other.phoneNumber) ?? canonicalAccountJid(other.id)
+}
+
 function plainText(message: WAMessage["message"]): string | undefined {
   if (!message) return
   const contentKeys = Object.keys(message).filter((key) => key !== "messageContextInfo")

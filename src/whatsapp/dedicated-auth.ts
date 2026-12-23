@@ -50,8 +50,20 @@ function validateCreds(creds: AuthenticationCreds, marker: unknown, ownerJid: st
   if (ownerJid !== pn && (ownerJid !== lid || !lid.endsWith("@lid"))) throw new DedicatedRefusal("identity")
 }
 
+/** The account the pairing command linked this store to. */
+export function linkedAccount(authDir: string): string {
+  try {
+    const marker = readPrivateJson(join(authDir, "dedicated-link.json"))
+    const owner = isRecord(marker) ? canonicalAccountJid(marker.ownerJid) : undefined
+    if (owner) return owner
+  } catch (error) {
+    if (!(error instanceof Error)) throw error
+  }
+  throw new DedicatedRefusal("credentials")
+}
+
 /** Call only under the pairing-compatible lock. Do not initialize, import, or pair here. */
-export async function loadDedicatedAuth(config: DedicatedConfig): Promise<Awaited<ReturnType<typeof useMultiFileAuthState>>> {
+export async function loadDedicatedAuth(config: Pick<DedicatedConfig, "authDir" | "ownerJid">): Promise<Awaited<ReturnType<typeof useMultiFileAuthState>>> {
   const { authDir, ownerJid } = config
   try {
     const stat = lstatSync(authDir)

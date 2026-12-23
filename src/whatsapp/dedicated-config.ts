@@ -64,7 +64,7 @@ function overlaps(first: string, second: string): boolean {
   return inside(first, second) || inside(second, first)
 }
 
-function parseConfig(value: unknown): DedicatedConfig {
+export function parseConfig(value: unknown): DedicatedConfig {
   if (!isRecord(value) || Object.keys(value).some((key) => !["authDir", "stateDir", "relaySocketPath", "ownerJid", "aiGroupJid", "family"].includes(key))) {
     throw new DedicatedRefusal("config")
   }

@@ -49,6 +49,7 @@ function fakeWire() {
       for (const resolve of acks.values()) resolve(undefined)
       acks.clear()
     },
+    async groupFetchAllParticipating() { throw new Error("unexpected group list") },
     async groupMetadata(jid) {
       if (jid !== family.groupJid) throw new Error("unexpected metadata lookup")
       ++reads

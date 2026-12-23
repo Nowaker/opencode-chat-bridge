@@ -30,7 +30,7 @@ type LiveConnection = {
   readonly poll: () => Promise<void>
 }
 
-function disconnect(error: unknown): Closure {
+export function disconnect(error: unknown): Closure {
   if (error instanceof DedicatedRefusal) return error.code === "identity" ? "identity" : "credentials"
   if (!isBoom(error)) return "transient"
   if (removedDevice(error.data) || error.output.statusCode === DisconnectReason.loggedOut) return "device-removed"
