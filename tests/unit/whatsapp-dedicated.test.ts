@@ -31,6 +31,9 @@ function fixture() {
   const sends: string[] = []
   const statuses: string[] = []
   const settlements: { id: string; definite?: boolean; providerId?: string; uncertain?: true }[] = []
+  const offers: OutboxItem[][] = []
+  const stop = new AbortController()
+  let relayDown = 0
   let now = postedAt + 10
   let outcome: ReplyDisposition = { kind: "confirmed", providerId: "PROVIDER123" }
   let failAcknowledgement = false
@@ -42,16 +45,26 @@ function fixture() {
 
   /** The same process on a new connection. */
   const reconnect = (liveSince: number): DedicatedRelay => new DedicatedRelay({
-    scope: { route, owner, liveSince }, signal: new AbortController().signal,
+    scope: { route, owner, liveSince }, signal: stop.signal,
     sendReply: async (parent, text, signal) => {
       sends.push(`${parent.groupJid}/${parent.eventId}/${parent.participantJid}:${text}`)
       return waitForInvalidation ? waitForInvalidation(signal) : outcome
     },
   }, {
     posts, attempts, now: () => now, status: (status) => statuses.push(status),
-    polling: { async outbox() { return { items: [], typingRooms: [] } } },
+    polling: {
+      async outbox() {
+        const items = offers.shift()
+        if (!items) stop.abort()
+        return { items: items ?? [], typingRooms: [] }
+      },
+    },
     relay: {
       async inbound(request) {
+        if (relayDown > 0) {
+          relayDown--
+          throw new RelayError("connection refused")
+        }
         if (inbox.has(request.eventId)) return { state: "duplicate" }
         inbox.set(request.eventId, request)
         return { state: "accepted" }
@@ -70,6 +83,12 @@ function fixture() {
 
   return {
     inbox, sends, statuses, settlements, reconnect,
+    /** Asks for answers until the relay has handed out these. */
+    async poll(transport: DedicatedRelay, ...answers: OutboxItem[][]) {
+      offers.push(...answers)
+      await transport.poll()
+    },
+    missNextPosts(count: number) { relayDown = count },
     expire() { now = postedAt + REPLY_WINDOW_MS },
     setOutcome(disposition: ReplyDisposition) { outcome = disposition },
     loseNextAcknowledgement() { failAcknowledgement = true },
@@ -163,6 +182,18 @@ describe("dedicated WhatsApp transport", () => {
     await replacement.deliver(reply)
     await replacement.deliver({ ...reply, outboxId: "obx_second" })
     expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] ready`])
+  })
+
+  test("offers a post that came while the relay was restarting until the relay takes it", async () => {
+    using f = fixture()
+    f.missNextPosts(2)
+    const transport = f.connect()
+    await transport.ingest({ type: "notify", messages: [message] })
+    expect([...f.inbox]).toEqual([])
+    await f.poll(transport, [], [reply])
+    expect([...f.inbox.keys()]).toEqual([eventId])
+    expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] ready`])
+    expect(f.statuses).toEqual(["inbound-error"])
   })
 
   test("posts the relay's notice of a failed post in place of the reply", async () => {
