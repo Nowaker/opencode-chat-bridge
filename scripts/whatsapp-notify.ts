@@ -28,7 +28,7 @@ async function main(): Promise<number> {
   const args = Bun.argv.slice(2)
   if (args.length === 1 && args[0] === "--help") {
     console.log(USAGE)
-    console.log("Exit 0: submitted to the transport (not acknowledged or delivered); 1: no confirmed submission; 2: invalid or conflicting request.")
+    console.log("Exit 0: submitted, WhatsApp took the message (no proof that a phone has it); 1: no confirmed submission; 2: invalid or conflicting request.")
     console.log("Repeat the same key and content to check the result or retry a definite refusal (unavailable). Do not retry with a new key.")
     return 0
   }
