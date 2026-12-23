@@ -31,8 +31,8 @@ export class Log<T> {
     for (const look of this.waiting) look()
   }
 
-  /** The first item that matches, already there or still to come. */
-  async first(matches: (item: T) => boolean, timeoutMs = 15_000): Promise<T> {
+  /** The first item that matches, already there or still to come. The limit only names what never came, also on a busy machine. */
+  async first(matches: (item: T) => boolean, timeoutMs = 50_000): Promise<T> {
     const found = Promise.withResolvers<T>()
     const look = (): void => {
       const item = this.all.find(matches)
