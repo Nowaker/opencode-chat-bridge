@@ -1,5 +1,4 @@
 import { writeSync } from "node:fs"
-import { createRequire } from "node:module"
 import { createInterface } from "node:readline/promises"
 import { Writable } from "node:stream"
 import { parseArgs } from "node:util"
@@ -10,6 +9,7 @@ import { dependencies } from "../package.json" with { type: "json" }
 import { silenceDedicatedConsole } from "../src/whatsapp/dedicated-console"
 import { newestVersion } from "../src/whatsapp/dedicated-provider"
 import { checkFreshStore, linkedOwner, lockFreshStore, PairingError, publishLinkedStore } from "./pair-whatsapp-store"
+import { renderQr } from "./pair-whatsapp-qr"
 import { enroll, trackKeyWrites } from "./pair-whatsapp-session"
 import type { PairingDisplay } from "./pair-whatsapp-session"
 
@@ -21,17 +21,6 @@ Live enrollment requires a private foreground terminal (direct SSH or local; no 
 Exit codes: 0 ready/linked, 2 usage or private terminal, 3 preflight/store/lock, 4 pairing/socket,
             5 auth persistence, 124 deadline, 130 interrupted (Ctrl-C or termination).
 `
-
-function renderQr(text: string): string {
-  const renderer: unknown = createRequire(import.meta.url)("qrcode-terminal")
-  if (typeof renderer !== "object" || !renderer || !("generate" in renderer) || typeof renderer.generate !== "function") {
-    throw new PairingError(3, "The pinned QR renderer is unavailable.")
-  }
-  let picture: string | undefined
-  renderer.generate(text, { small: true }, (output: string) => { picture = output })
-  if (!picture) throw new PairingError(3, "The pinned QR renderer did not render a QR.")
-  return picture
-}
 
 const screenClear = "\x1b[2J\x1b[H"
 function showPairing(display: PairingDisplay): void {

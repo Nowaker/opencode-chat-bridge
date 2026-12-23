@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import { Boom } from "@hapi/boom"
 import { DisconnectReason, initAuthCreds, useMultiFileAuthState } from "baileys"
 import type { AuthenticationCreds } from "baileys"
+import { renderQr } from "../../scripts/pair-whatsapp-qr"
 import { enroll, trackKeyWrites } from "../../scripts/pair-whatsapp-session"
 import type { PairingDisplay, PairingSocket } from "../../scripts/pair-whatsapp-session"
 import { lockFreshStore, PairingError, publishLinkedStore } from "../../scripts/pair-whatsapp-store"
@@ -64,6 +66,21 @@ test("a new attempt sets aside the keys a failed one left behind", () => {
   expect(readdirSync(path)).toEqual([])
   const aside = readdirSync(dirname(path)).find((name) => name.startsWith("whatsapp-linked-auth.failed-"))
   expect(readdirSync(join(dirname(path), aside ?? "nothing set aside"))).toEqual(["pre-key-1.json"])
+})
+
+test("the QR code is painted with backgrounds, dark on light, module for module as the library computed it", () => {
+  let computed = ""
+  createRequire(import.meta.url)("qrcode-terminal").generate("a linking code", (picture: string) => { computed = picture })
+  const expected = computed.trimEnd().split("\n").slice(1, -1).map((row) => Array.from(row.matchAll(/\x1b\[4([07])m/g), ([, colour]) => colour === "7"))
+
+  const painted = renderQr("a linking code").split("\n").flatMap((line) => {
+    const pairs = [...line.matchAll(/\x1b\[48;5;(\d+)(?:;38;5;(\d+))?m([ ▄]+)/g)].flatMap(([, back, front, run]) =>
+      Array.from(run ?? "", (character) => [back === "231", (character === "▄" ? front : back) === "231"]))
+    return [pairs.map(([upper]) => upper), pairs.map(([, lower]) => lower)]
+  })
+  expect(painted.slice(2, 2 + expected.length).map((row) => row.slice(3, -3))).toEqual(expected)
+  const margin = [...painted.slice(0, 2), ...painted.slice(-2), ...painted.map((row) => [...row.slice(0, 3), ...row.slice(-3)])]
+  expect(margin.flat()).not.toContain(false)
 })
 
 function authenticate(creds: AuthenticationCreds): void {
