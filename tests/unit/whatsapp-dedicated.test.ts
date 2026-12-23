@@ -227,14 +227,23 @@ describe("dedicated WhatsApp transport", () => {
     expect(f.settlements).toEqual([{ id: "obx_reply", uncertain: true }, { id: "obx_reply", uncertain: true }])
   })
 
-  test("re-offers preserve proven pre-submit refusal rather than marking it uncertain", async () => {
+  test("an answer that could not leave goes out when the relay offers it again", async () => {
     using f = fixture()
     const transport = f.connect()
     await transport.ingest({ type: "notify", messages: [message] })
     f.setOutcome({ kind: "refused" })
     await transport.deliver(reply)
-    await f.connect().deliver(reply)
-    expect(f.settlements).toEqual([{ id: "obx_reply", definite: true }, { id: "obx_reply", definite: true }])
+    f.setOutcome({ kind: "confirmed", providerId: "PROVIDER123" })
+    await f.reconnect(postedAt + 5).deliver(reply)
+    expect(f.sends).toHaveLength(2)
+    expect(f.settlements).toEqual([{ id: "obx_reply", definite: false }, { id: "obx_reply", providerId: "PROVIDER123" }])
+  })
+
+  test("a second copy of a post with a later time changes nothing", async () => {
+    using f = fixture()
+    const transport = f.connect(postedAt - 2000)
+    await transport.ingest({ type: "notify", messages: [{ ...message, messageTimestamp: postedAt / 1000 - 2 }, message] })
+    await transport.deliver({ ...reply, replyBy: postedAt - 2000 + REPLY_WINDOW_MS })
     expect(f.sends).toHaveLength(1)
   })
 
@@ -252,7 +261,9 @@ describe("dedicated WhatsApp transport", () => {
     if (cause === "edit-or-delete") f.invalidate([message.key])
     else await transport.ingest({ type: "notify", messages: [{ ...message, message: { conversation: "changed" } }] })
     await delivery
-    expect(f.settlements).toEqual([{ id: "obx_reply", definite: true }])
+    await transport.deliver(reply)
+    expect(f.sends).toHaveLength(1)
+    expect(f.settlements).toEqual([{ id: "obx_reply", definite: false }, { id: "obx_reply", definite: true }])
   })
 
   test("repeats only the relay ACK after losing it and restarting", async () => {

@@ -128,8 +128,13 @@ async function runConnection(options: ConnectionOptions, version: WAVersion | un
 export async function runDedicatedConnection(options: ConnectionOptions): Promise<number> {
   let reconnectDelay = 1_000
   let version: WAVersion | undefined
+  let renewed = false
   while (!options.signal.aborted) {
     const { outcome, readyAt } = await runConnection(options, version)
+    if (readyAt !== undefined && options.now() - readyAt >= 60_000) {
+      reconnectDelay = 1_000
+      renewed = false
+    }
     switch (outcome) {
       case "stopped": return 0
       case "operational": options.status("operational-error"); return 1
@@ -139,8 +144,9 @@ export async function runDedicatedConnection(options: ConnectionOptions): Promis
       case "refused": options.status(outcome); return 2
       case "outdated":
         // WhatsApp turns away the version Baileys was released with some months later, long before Baileys stops working.
-        if (version === undefined) {
+        if (!renewed) {
           version = await options.newestVersion()
+          renewed = true
           if (version) break
         }
         options.status("refused")
@@ -148,7 +154,6 @@ export async function runDedicatedConnection(options: ConnectionOptions): Promis
       case "transient":
         if (options.signal.aborted) return 0
         options.status("reconnecting")
-        if (readyAt !== undefined && options.now() - readyAt >= 60_000) reconnectDelay = 1_000
         try {
           await wait(reconnectDelay, undefined, { signal: options.signal })
         } catch (error) {

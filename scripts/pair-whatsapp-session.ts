@@ -1,5 +1,5 @@
 import { DisconnectReason } from "baileys"
-import type { AuthenticationState, ConnectionState, SignalKeyStore } from "baileys"
+import type { AuthenticationState, ConnectionState, SignalKeyStore, WAVersion } from "baileys"
 import { isRecord } from "../src/otp/guards"
 import { closeCode } from "../src/whatsapp/dedicated-provider"
 import { linkedOwner, PairingError } from "./pair-whatsapp-store"
@@ -26,12 +26,15 @@ type Attempt = {
   readonly signal: AbortSignal
 }
 
-function runAttempt({ socket, method, authenticated, show, signal }: Attempt): Promise<"open" | "restart"> {
+/** How an attempt ends that did not fail. "outdated": WhatsApp no longer takes the version it announced. */
+type Outcome = "open" | "restart" | "outdated"
+
+function runAttempt({ socket, method, authenticated, show, signal }: Attempt): Promise<Outcome> {
   return new Promise((resolve, reject) => {
     let active = true
     let requested = false
     let newLogin = false
-    function finish(result: "open" | "restart" | PairingError): void {
+    function finish(result: Outcome | PairingError): void {
       if (!active) return
       active = false
       socket.ev.off("connection.update", update)
@@ -47,6 +50,7 @@ function runAttempt({ socket, method, authenticated, show, signal }: Attempt): P
         if (event.connection === "close") {
           const status = closeCode(event.lastDisconnect?.error)
           if (status === DisconnectReason.restartRequired && authenticated()) finish("restart")
+          else if (status === 405) finish("outdated")
           else if (status === DisconnectReason.loggedOut) finish(new PairingError(4, "WhatsApp rejected or logged out the socket."))
           else finish(new PairingError(4, `WhatsApp disconnected before enrollment could be verified${status === undefined ? "" : ` (code ${status})`}.`))
         } else if (event.connection === "open") {
@@ -114,18 +118,20 @@ export function trackKeyWrites(keys: SignalKeyStore, controller: AbortController
 export async function enroll(options: {
   readonly auth: AuthenticationState
   readonly method: PairingMethod
-  readonly connect: (auth: AuthenticationState) => PairingSocket
+  readonly connect: (auth: AuthenticationState, version?: WAVersion) => PairingSocket
+  readonly newestVersion: () => Promise<WAVersion | undefined>
   readonly show: (display: PairingDisplay) => void
   readonly signal: AbortSignal
 }): Promise<void> {
-  const { auth, method, connect, show, signal } = options
+  const { auth, method, connect, newestVersion, show, signal } = options
+  let version: WAVersion | undefined
   const authenticated = () => {
     const owner = linkedOwner(auth.creds)
     return owner !== undefined && (method.kind === "qr" || owner === `${method.number}@s.whatsapp.net`)
   }
   const attempt = async (selected?: PairingMethod) => {
     signal.throwIfAborted()
-    const socket = connect(auth)
+    const socket = connect(auth, version)
     try {
       return await runAttempt({ socket, method: selected, authenticated, show, signal })
     } finally {
@@ -133,9 +139,15 @@ export async function enroll(options: {
       finally { await socket.end(undefined) }
     }
   }
-  if (await attempt(method) === "restart") {
+  let outcome = await attempt(method)
+  if (outcome === "outdated") {
+    version = await newestVersion()
+    if (version) outcome = await attempt(method)
+  }
+  if (outcome === "outdated") throw new PairingError(4, "WhatsApp refused this client as too old (code 405). Baileys needs an update.")
+  if (outcome === "restart") {
     show({ kind: "reconnecting" })
-    if (await attempt() !== "open") throw new PairingError(4, "WhatsApp requested more than one enrollment restart.")
+    if (await attempt() !== "open") throw new PairingError(4, "WhatsApp did not accept the new linked device after its restart.")
   }
   signal.throwIfAborted()
 }

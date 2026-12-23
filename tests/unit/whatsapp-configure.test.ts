@@ -110,9 +110,12 @@ test("reports a logged-out device as such and leaves the login store alone", asy
   expect(existsSync(join(f.authDir, "dedicated-link.json"))).toBe(true)
 })
 
-test("names the code when WhatsApp refuses this client", async () => {
-  using f = linkedDevice([ai], { connection: "close", lastDisconnect: { error: new Boom("too old", { statusCode: 405 }), date: new Date() } })
-  await expect(configureDedicated(f.dir, names, f.openWire)).rejects.toMatchObject({ status: 2, message: "WhatsApp refused this client (code 405)." })
+test.each([
+  [403, "WhatsApp refused this client (code 403)."],
+  [405, "WhatsApp refused this client as too old (code 405). Baileys needs an update."],
+])("names the code when WhatsApp refuses this client with %i", async (statusCode, message) => {
+  using f = linkedDevice([ai], { connection: "close", lastDisconnect: { error: new Boom("refused", { statusCode }), date: new Date() } })
+  await expect(configureDedicated(f.dir, names, f.openWire, async () => [2, 3000, 1])).rejects.toMatchObject({ status: 2, message })
 })
 
 test("does not refuse group messages while the AI group is unknown, because their sender keys would be lost", async () => {

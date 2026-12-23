@@ -17,6 +17,7 @@ const member = { pn: "15550001112", lid: "19991110001" }
 const outsider = "19991110002@lid"
 const ai: Group = { id: "12000000001@g.us", subject: "Vibeterm AI", members: [owner] }
 const family: Group = { id: "12000000002@g.us", subject: "Family notes", members: [owner, member] }
+const BUILT_IN_REVISION = DEFAULT_CONNECTION_CONFIG.version[2]
 const NEWEST_REVISION = 1_999_999_999
 const root = new URL("../../", import.meta.url).pathname
 
@@ -58,9 +59,10 @@ function fakeRelay(directory: string) {
 }
 
 /** A runtime folder whose device was linked and set up with the real tools. */
-async function linkedBridge() {
+async function linkedBridge(refusal: (revision: number | null | undefined) => string | undefined = () => undefined) {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "wab-"))
   const whatsapp = await fakeWhatsApp(owner, [member], [ai, family], { revision: NEWEST_REVISION })
+  whatsapp.refuseLogins(({ userAgent }) => refusal(userAgent?.appVersion?.tertiary))
   const relay = fakeRelay(join(directory, "whatsapp-relay"))
   const running = new Set<Bun.Subprocess>()
   const command = (script: string, ...args: string[]): string[] =>
@@ -200,14 +202,15 @@ test("a post keeps its answer through a dropped connection and a failed request 
   expect(connector.status.all).toEqual(["starting", "online", "closed-428", "reconnecting", "online"])
 }, 60_000)
 
-test("a version WhatsApp no longer takes is replaced once, any other refusal and a removed device end the connector", async () => {
-  await using bridge = await linkedBridge()
+test("linking, setup and connector each replace a version WhatsApp no longer takes; any other refusal and a removed device end the connector", async () => {
+  await using bridge = await linkedBridge((revision) => revision === NEWEST_REVISION ? undefined : "405")
   const { whatsapp } = bridge
-  whatsapp.logins.length = 0
-  whatsapp.refuseLogins(({ userAgent }) => userAgent?.appVersion?.tertiary === NEWEST_REVISION ? undefined : "405")
   const connector = await bridge.connect()
   await connector.online()
-  expect(whatsapp.logins.map(({ userAgent }) => userAgent?.appVersion?.tertiary)).toEqual([DEFAULT_CONNECTION_CONFIG.version[2], NEWEST_REVISION])
+  expect(whatsapp.logins.map(({ userAgent }) => userAgent?.appVersion?.tertiary)).toEqual([
+    BUILT_IN_REVISION, NEWEST_REVISION, NEWEST_REVISION, // linking, with the restart WhatsApp asks for
+    BUILT_IN_REVISION, NEWEST_REVISION, BUILT_IN_REVISION, NEWEST_REVISION,
+  ])
   whatsapp.send({ tag: "stream:error", attrs: { code: "401" }, content: [{ tag: "conflict", attrs: { type: "device_removed" } }] })
   expect({ exit: await connector.exited, status: connector.status.all }).toEqual({ exit: 3, status: ["starting", "closed-405", "online", "closed-401", "device-removed"] })
 

@@ -75,8 +75,10 @@ export class DedicatedRelay {
       const { command } = observed
       const previous = posts.parents.get(observed.eventId)?.parent
       if (previous) {
-        if (!command || previous.postedAt !== command.parent.postedAt || previous.quotedText !== command.parent.quotedText ||
-            previous.participantJid !== command.parent.participantJid) posts.invalidate([message.key])
+        // The same post again, when part of it had to be asked for twice, may carry a later time.
+        if (!command || previous.quotedText !== command.parent.quotedText || previous.participantJid !== command.parent.participantJid) {
+          posts.invalidate([message.key])
+        }
         continue
       }
       if (!command) {
@@ -99,12 +101,13 @@ export class DedicatedRelay {
     await Promise.all(requests)
   }
 
-  private async settle(id: string, disposition: ReplyDisposition = { kind: "refused" }): Promise<void> {
+  /** `definite`: a refusal that another offer of the same answer cannot change. */
+  private async settle(id: string, disposition: ReplyDisposition = { kind: "refused" }, definite = true): Promise<void> {
     const { relay, status } = this.dependencies
     try {
       switch (disposition.kind) {
         case "confirmed": await relay.ack(id, disposition.providerId); break
-        case "refused": await relay.nack(id, "dedicated transport refused before submission", true); break
+        case "refused": await relay.nack(id, "dedicated transport refused before submission", definite); break
         case "uncertain": await relay.markUncertain(id); break
         default: disposition satisfies never
       }
@@ -133,9 +136,14 @@ export class DedicatedRelay {
         entry.parent.replyBy !== replyBy || replyBy <= now() || replyBy - now() > REPLY_WINDOW_MS) return this.settle(id)
     if (!attempts.reserve(roomId, replyToEventId, fingerprint)) return this.settle(id)
     const disposition = await sendReply(entry.parent, formatted, AbortSignal.any([signal, entry.validity.signal]))
-    if (disposition.kind === "uncertain") status("reply-uncertain")
-    else attempts.settle(roomId, replyToEventId, disposition)
-    await this.settle(id, disposition)
+    switch (disposition.kind) {
+      case "confirmed": attempts.confirm(roomId, replyToEventId, disposition.providerId); break
+      case "uncertain": status("reply-uncertain"); break
+      // Nothing left, for one because the line was dead without anyone knowing. While the post waits, the next offer may do.
+      case "refused": attempts.release(roomId, replyToEventId); break
+      default: disposition satisfies never
+    }
+    await this.settle(id, disposition, false)
   }
 
   async poll(): Promise<void> {

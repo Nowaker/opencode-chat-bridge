@@ -6,7 +6,7 @@ import { linkedAccount, loadDedicatedAuth, lockDedicatedAuth } from "./dedicated
 import { DedicatedRefusal, parseConfig } from "./dedicated-config"
 import type { DedicatedConfig } from "./dedicated-config"
 import { disconnect } from "./dedicated-connection"
-import { closeCode, dedicatedProvider } from "./dedicated-provider"
+import { closeCode, dedicatedProvider, newestVersion } from "./dedicated-provider"
 import type { OpenWire, Provider } from "./dedicated-provider"
 import { bindOwner, familyRosterMatches, otherMember } from "./dedicated-scope"
 import type { BoundOwner } from "./dedicated-scope"
@@ -50,22 +50,23 @@ function chooseGroups(groups: readonly GroupMetadata[], names: GroupNames, owner
   return { config: { aiGroupJid: ai.id, family }, summary: [...summary, `Family group "${names.familyGroup}": you and one other person.`] }
 }
 
-async function readGroups(provider: Provider): Promise<GroupMetadata[]> {
-  const online = Promise.withResolvers<void>()
+/** "outdated" when WhatsApp no longer takes the version this connection announced. */
+async function readGroups(provider: Provider): Promise<GroupMetadata[] | "outdated"> {
+  const online = Promise.withResolvers<boolean>()
   const update = ({ connection, lastDisconnect, qr }: BaileysEventMap["connection.update"]): void => {
-    if (connection === "open") return online.resolve()
+    if (connection === "open") return online.resolve(true)
     if (qr !== undefined) return online.reject(new DedicatedRefusal("credentials"))
     if (connection !== "close") return
     const reason = disconnect(lastDisconnect?.error)
+    if (reason === "outdated") return online.resolve(false)
     online.reject(reason === "device-removed" ? new SetupRefusal("WhatsApp logged this device out. Link it again.", 3)
       : reason === "transient" ? new SetupRefusal("WhatsApp closed the connection. Try again.", 1)
-      : reason === "refused" || reason === "outdated" ? new SetupRefusal(`WhatsApp refused this client (code ${closeCode(lastDisconnect?.error)}).`) : new DedicatedRefusal("credentials"))
+      : reason === "refused" ? new SetupRefusal(`WhatsApp refused this client (code ${closeCode(lastDisconnect?.error)}).`) : new DedicatedRefusal("credentials"))
   }
   const timeout = setTimeout(() => online.reject(new SetupRefusal("WhatsApp did not answer in time. Try again.", 1)), CONNECT_TIMEOUT_MS)
   provider.ev.on("connection.update", update)
   try {
-    await online.promise
-    return await provider.groups()
+    return await online.promise ? await provider.groups() : "outdated"
   } finally {
     clearTimeout(timeout)
     provider.ev.off("connection.update", update)
@@ -85,7 +86,7 @@ function privateRoot(path: string): string {
  * Write the connector's private config for the device linked in `dir`, looking
  * the groups up by name so that nobody has to find or type a WhatsApp id.
  */
-export async function configureDedicated(dir: string, names: GroupNames, openWire?: OpenWire): Promise<string[]> {
+export async function configureDedicated(dir: string, names: GroupNames, openWire?: OpenWire, newest = newestVersion): Promise<string[]> {
   const root = privateRoot(dir)
   const authDir = join(root, "whatsapp-linked-auth")
   using _lock = lockDedicatedAuth(authDir)
@@ -93,7 +94,13 @@ export async function configureDedicated(dir: string, names: GroupNames, openWir
   const auth = await loadDedicatedAuth({ authDir, ownerJid })
   const owner = bindOwner(auth.state.creds.me, ownerJid)
   if (!owner) throw new DedicatedRefusal("identity")
-  const groups = await readGroups(dedicatedProvider({ ownerJid }, auth, openWire)())
+  const connect = dedicatedProvider({ ownerJid }, auth, openWire)
+  let groups = await readGroups(connect())
+  if (groups === "outdated") {
+    const version = await newest()
+    if (version) groups = await readGroups(connect(version))
+  }
+  if (groups === "outdated") throw new SetupRefusal("WhatsApp refused this client as too old (code 405). Baileys needs an update.")
   const { config: chosen, summary } = chooseGroups(groups, names, owner, join(root, "whatsapp-notify", "notify.sock"))
   const config = parseConfig({
     authDir, stateDir: join(root, "whatsapp-state"), relaySocketPath: join(root, "whatsapp-relay", "relay.sock"), ownerJid, ...chosen,

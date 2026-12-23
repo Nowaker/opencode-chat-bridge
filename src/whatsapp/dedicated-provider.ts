@@ -83,23 +83,6 @@ class SentMessages {
   }
 }
 
-/**
- * The SDK resolves sendMessage after writing the frame, before the server's acknowledgement. What it rejects with is not
- * always an Error: a connection that closes meanwhile rejects with the bare close code.
- */
-async function submit(socket: WireSocket, target: Target, text: string, messages: SentMessages): Promise<string> {
-  const id = generateMessageIDV2(socket.authState.creds.me?.id)
-  const ack = socket.waitForMessage(id, 25_000).catch(() => undefined)
-  const sent = await socket.sendMessage(target.group, { text, linkPreview: null }, {
-    messageId: id, quoted: target.quoted,
-  })
-  if (sent?.message) messages.add(id, { group: target.group, readers: target.readers, content: sent.message })
-  const response = await ack
-  if (sent?.key.id !== id || sent.key.remoteJid !== target.group || response?.tag !== "ack" || response.attrs.class !== "message" ||
-      response.attrs.id !== id || response.attrs.from !== target.group || response.attrs.error !== undefined) throw new ProviderSendError()
-  return id
-}
-
 export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: OpenWire = makeWASocket): ProviderFactory {
   const messages = new SentMessages()
   return (version) => {
@@ -118,13 +101,40 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       return operationResult
     }
     let familySnapshot: GroupMetadata | undefined
-    let activeSend: (() => void) | undefined
+    let onEncrypt: ((content: proto.IMessage) => void) | undefined
     let lastSend: Promise<void> = Promise.resolve()
     /** One send at a time: the patch hook below cannot tell whose message Baileys is about to encrypt. */
     function inTurn<T>(send: () => Promise<T>): Promise<T> {
       const result = lastSend.then(send)
       lastSend = result.then(() => {}, () => {})
       return result
+    }
+    /**
+     * Baileys resolves sendMessage after writing the frame, before WhatsApp acknowledges it. What it rejects with is not
+     * always an Error: a connection that closes meanwhile rejects with the bare close code.
+     */
+    async function submit({ group, readers, quoted }: Target, text: string, valid: () => boolean): Promise<ReplyDisposition> {
+      const id = generateMessageIDV2(socket.authState.creds.me?.id)
+      let prepared = false
+      onEncrypt = (content) => {
+        if (!valid()) throw new ProviderSendError()
+        // The message comes first, and after it the group key for phones that lack it. A phone may ask for the message
+        // again while Baileys is still busy with the rest.
+        if (!prepared) messages.add(id, { group, readers, content })
+        prepared = true
+      }
+      try {
+        const acknowledged = socket.waitForMessage(id, 25_000).catch(() => undefined)
+        await socket.sendMessage(group, { text, linkPreview: null }, { messageId: id, quoted })
+        const ack = await acknowledged
+        const { class: kind, id: about, from, error } = ack?.attrs ?? {}
+        return ack?.tag === "ack" && kind === "message" && about === id && from === group && error === undefined
+          ? { kind: "confirmed", providerId: id } : { kind: "uncertain" }
+      } catch {
+        return { kind: prepared ? "uncertain" : "refused" }
+      } finally {
+        onEncrypt = undefined
+      }
     }
     const { keys } = auth.state
     const socket = openWire({
@@ -162,8 +172,8 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       patchMessageBeforeSending: (message) => {
         // A message that already went out goes only to the device that asked for it again.
         if (messages.includes(message)) return message
-        if (!activeSend) throw new ProviderSendError()
-        activeSend()
+        if (!onEncrypt) throw new ProviderSendError()
+        onEncrypt(message)
         return message
       },
       cachedGroupMetadata: async (jid) => {
@@ -214,25 +224,16 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
             key: { remoteJid: config.aiGroupJid, id: parent.eventId, participant: parent.participantJid, fromMe: false },
             message: { conversation: parent.quotedText },
           }
-          let prepared = false
-          activeSend = () => {
-            if (!valid()) throw new ProviderSendError()
-            prepared = true
-          }
           // Baileys awaits more work after the patch hook. end() moves an open ws to
           // CLOSING synchronously, and sendRawMessage checks isOpen before ws.send.
           const cancel = (): void => { void end(new ProviderSendError()) }
           signal.addEventListener("abort", cancel, { once: true })
           const expiry = setTimeout(cancel, parent.replyBy - Date.now())
           try {
-            const providerId = await submit(socket, { group: config.aiGroupJid, readers: owner, quoted }, text, messages)
-            return providerMessageId(providerId) ? { kind: "confirmed", providerId } : { kind: "uncertain" }
-          } catch {
-            return prepared ? { kind: "uncertain" } : { kind: "refused" }
+            return await submit({ group: config.aiGroupJid, readers: owner, quoted }, text, valid)
           } finally {
             signal.removeEventListener("abort", cancel)
             clearTimeout(expiry)
-            activeSend = undefined
           }
         })
       },
@@ -246,19 +247,12 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
           if (signal.aborted || !owner || !familyRosterMatches(metadata, family, owner)) throw new FamilyNotificationNotSubmitted()
           // The SDK must encrypt to the same freshly verified roster, not a second unverified lookup.
           familySnapshot = metadata
-          let prepared = false
-          activeSend = () => {
-            if (signal.aborted || !bindOwner(socket.authState.creds.me, config.ownerJid)) throw new ProviderSendError()
-            prepared = true
-          }
-          try {
-            return await submit(socket, { group: family.groupJid, readers: memberJids(metadata) }, formatted, messages)
-          } catch (error) {
-            throw prepared ? error : new FamilyNotificationNotSubmitted()
-          } finally {
-            familySnapshot = undefined
-            activeSend = undefined
-          }
+          const result = await submit({ group: family.groupJid, readers: memberJids(metadata) }, formatted,
+            () => !signal.aborted && bindOwner(socket.authState.creds.me, config.ownerJid) !== undefined)
+          familySnapshot = undefined
+          if (result.kind === "refused") throw new FamilyNotificationNotSubmitted()
+          if (result.kind === "uncertain") throw new ProviderSendError()
+          return result.providerId
         })
       },
     }

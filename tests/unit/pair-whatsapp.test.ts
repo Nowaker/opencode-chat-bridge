@@ -115,13 +115,15 @@ test("an SDK key-store write rejection marks enrollment failed even if the SDK c
   expect(controller.signal.reason).toMatchObject({ status: 5 })
 })
 
+const newestVersion = async (): Promise<never> => { throw new Error("only a refused version needs a newer one") }
+
 test("a refused phone-code request says what WhatsApp answered", async () => {
   using _lock = lockFreshStore(path)
   const { state } = await useMultiFileAuthState(path)
   const ev = new EventEmitter()
   queueMicrotask(() => ev.emit("connection.update", { qr: "fixture" }))
   await expect(enroll({
-    auth: state, method: { kind: "phone", number: "15550100420" }, show() {}, signal: AbortSignal.timeout(1000),
+    auth: state, method: { kind: "phone", number: "15550100420" }, newestVersion, show() {}, signal: AbortSignal.timeout(1000),
     connect: () => ({ ev, async requestPairingCode() { throw new Boom("rate-overlimit", { data: 429 }) }, async end() {} }),
   })).rejects.toMatchObject({ status: 4, message: expect.stringContaining("(code 429)") })
 })
@@ -156,7 +158,7 @@ test("phone mode displays a single code, then requires authenticated open after 
   }
 
   await enroll({
-    auth: state, method: { kind: "phone", number: "15550100420" }, connect,
+    auth: state, method: { kind: "phone", number: "15550100420" }, connect, newestVersion,
     signal: AbortSignal.timeout(1000),
     show(display) {
       displayed.push(display)
@@ -181,7 +183,7 @@ test("deadline aborts a quiet socket and closes it without claiming success", as
   let closed = false
 
   const attempt = enroll({
-    auth: state, method: { kind: "qr" }, signal: controller.signal, show: () => undefined,
+    auth: state, method: { kind: "qr" }, newestVersion, signal: controller.signal, show: () => undefined,
     connect: () => ({
       ev: new EventEmitter(),
       async requestPairingCode() { throw new Error("QR cannot request a phone code") },

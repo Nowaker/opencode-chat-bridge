@@ -5,14 +5,17 @@ import { join } from "node:path"
 import { openPrivateFile } from "./dedicated-config"
 
 export type ReplyDisposition = { readonly kind: "confirmed"; readonly providerId: string } | { readonly kind: "refused" } | { readonly kind: "uncertain" }
-type PriorAttempt = { readonly outbox: string; readonly disposition: ReplyDisposition }
+type PriorAttempt = { readonly outbox: string; readonly disposition: Exclude<ReplyDisposition, { kind: "refused" }> }
 type AttemptRow = { readonly outbox: string; readonly providerId: string | null }
 
 function hash(...fields: string[]): string {
   return createHash("sha256").update(JSON.stringify(fields)).digest("hex")
 }
 
-/** A committed reservation is permanent: a crash can occur after WhatsApp accepts but before it returns an ID. */
+/**
+ * One answer per post, across restarts. A reservation without a provider ID stands for an unknown outcome, because a crash
+ * can come after WhatsApp took the message and before it said so. Only a send that is known not to have left gives it back.
+ */
 export class ReplyAttempts {
   private readonly database: Database
 
@@ -39,20 +42,19 @@ export class ReplyAttempts {
       "SELECT outbox, provider_id AS providerId FROM attempts WHERE parent = ?",
     ).get(hash(group, eventId))
     if (!row) return null
-    // NULL reserves an unknown outcome even across a crash; an empty ID records proven non-submission.
-    const disposition: ReplyDisposition = row.providerId === null ? { kind: "uncertain" }
-      : row.providerId === "" ? { kind: "refused" } : { kind: "confirmed", providerId: row.providerId }
-    return { outbox: row.outbox, disposition }
+    return { outbox: row.outbox, disposition: row.providerId === null ? { kind: "uncertain" } : { kind: "confirmed", providerId: row.providerId } }
   }
 
   reserve(group: string, eventId: string, outboxFingerprint: string): boolean {
     return this.database.run("INSERT OR IGNORE INTO attempts (parent, outbox) VALUES (?, ?)", [hash(group, eventId), outboxFingerprint]).changes === 1
   }
 
-  settle(group: string, eventId: string, disposition: Exclude<ReplyDisposition, { kind: "uncertain" }>): void {
-    this.database.run("UPDATE attempts SET provider_id = ? WHERE parent = ?", [
-      disposition.kind === "confirmed" ? disposition.providerId : "", hash(group, eventId),
-    ])
+  confirm(group: string, eventId: string, providerId: string): void {
+    this.database.run("UPDATE attempts SET provider_id = ? WHERE parent = ?", [providerId, hash(group, eventId)])
+  }
+
+  release(group: string, eventId: string): void {
+    this.database.run("DELETE FROM attempts WHERE parent = ? AND provider_id IS NULL", [hash(group, eventId)])
   }
 
   [Symbol.dispose](): void {

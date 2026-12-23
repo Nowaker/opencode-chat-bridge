@@ -40,7 +40,7 @@ function fakeWire() {
   let acknowledge = true
   let beforeEncrypt = (): void => {}
   let beforeWrite = (): void => {}
-  let afterWrite = (): void => {}
+  let afterWrite = (_id: string): void => {}
   const acks = new Map<string, (node: BinaryNode | undefined) => void>()
   let reads = 0
   let socketOptions: Parameters<OpenWire>[0] | undefined
@@ -71,10 +71,12 @@ function fakeWire() {
       beforeEncrypt()
       const envelope: proto.IMessage = "text" in body ? { conversation: body.text } : {}
       await options.patchMessageBeforeSending?.(envelope)
+      // The first message to a group is followed by the group key, through the same hook.
+      await options.patchMessageBeforeSending?.({ senderKeyDistributionMessage: { groupId: jid } })
       beforeWrite()
       if (socketState !== "open") throw new Error("socket not open")
       writes.push({ jid, body, recipients: targets?.participants.map(({ id: target }) => target) ?? [] })
-      afterWrite()
+      afterWrite(id)
       acks.get(id)?.(acknowledge && socketState === "open" ? { tag: "ack", attrs: { id, class: "message", from: jid } } : undefined)
       acks.delete(id)
       return { key: { id, remoteJid: jid } }
@@ -84,7 +86,7 @@ function fakeWire() {
   return { ev, provider, writes, stored, failWrites() { writable = false }, options: () => socketOptions, reads: () => reads, setRoster(value: GroupMetadata) { metadata = value }, loseAck() { acknowledge = false },
     onPrepare(callback: () => void) { beforeEncrypt = callback },
     onBeforeWrite(callback: () => void) { beforeWrite = callback },
-    onAfterWrite(callback: () => void) { afterWrite = callback },
+    onAfterWrite(callback: (id: string) => void) { afterWrite = callback },
   }
 }
 
@@ -147,6 +149,16 @@ test("a reply waits for the note being sent instead of being refused", async () 
   expect(fake.writes.map(({ jid }) => jid)).toEqual([family.groupJid, aiGroupJid])
 })
 
+test("a phone that asks again while Baileys is still busy sending gets the message, and nobody else does", async () => {
+  const fake = fakeWire()
+  const asked: Promise<proto.IMessage | undefined>[] = []
+  fake.onAfterWrite((id) => {
+    for (const participant of [lid, memberJid]) asked.push(Promise.resolve(fake.options()?.getMessage?.({ remoteJid: aiGroupJid, id, participant })))
+  })
+  await fake.provider.sendReply(parentPost(), "[AI] ready", new AbortController().signal)
+  expect(await Promise.all(asked)).toEqual([{ conversation: "[AI] ready" }, undefined])
+})
+
 test("a note that failed does not keep the next reply from going out", async () => {
   const fake = fakeWire()
   fake.setRoster({ ...roster, size: 3 })
@@ -180,31 +192,42 @@ test("a login folder that can't be written to ends the connection", async () => 
 
 const noPosts = { invalidate() {}, clear() {} }
 
-/** Every login ends with this code from WhatsApp. */
-async function refusedLogins(code: number, newest?: WAVersion) {
+/** Each login ends with the next of these codes from WhatsApp, a negative one after a minute online. */
+async function logins(codes: number[], newest: WAVersion[] = []) {
   const statuses: string[] = []
   const announced: (WAVersion | undefined)[] = []
+  let now = 0
   const exit = await runDedicatedConnection({
-    route: config, signal: new AbortController().signal, now: Date.now, posts: noPosts, newestVersion: async () => newest,
+    route: config, signal: new AbortController().signal, now: () => now, posts: noPosts, newestVersion: async () => newest.shift(),
     status: (status) => statuses.push(status),
     openProvider: (current) => {
       announced.push(current)
       const { ev, provider } = fakeWire()
-      queueMicrotask(() => ev.emit("connection.update", { connection: "close", lastDisconnect: { error: new Boom("synthetic", { statusCode: code }), date: new Date(0) } }))
+      const code = codes.shift()
+      if (code === undefined) throw new Error("one login too many")
+      queueMicrotask(() => {
+        if (code < 0) ev.emit("connection.update", { connection: "open", receivedPendingNotifications: true })
+        if (code < 0) now += 60_000
+        ev.emit("connection.update", { connection: "close", lastDisconnect: { error: new Boom("synthetic", { statusCode: Math.abs(code) }), date: new Date(0) } })
+      })
       return provider
     },
-    runLive: () => { throw new Error("must not go live") },
+    runLive: () => ({ ingest: async () => {}, poll: async () => {} }),
   })
   return { exit, statuses, announced }
 }
 
 test.each([402, 403, 406, 409, 440])("does not log in again after WhatsApp refused this client with code %i", async (code) => {
-  expect(await refusedLogins(code, version)).toEqual({ exit: 2, statuses: [`closed-${code}`, "refused"], announced: [undefined] })
+  expect(await logins([code], [version])).toEqual({ exit: 2, statuses: [`closed-${code}`, "refused"], announced: [undefined] })
 })
 
-test("announces a newer version once when WhatsApp says this one is too old", async () => {
-  expect(await refusedLogins(405, version)).toEqual({ exit: 2, statuses: ["closed-405", "closed-405", "refused"], announced: [undefined, version] })
-  expect(await refusedLogins(405)).toEqual({ exit: 2, statuses: ["closed-405", "refused"], announced: [undefined] })
+test("announces a newer version when WhatsApp says this one is too old, once until a connection has lasted", async () => {
+  const later: WAVersion = [2, 3000, 2]
+  expect(await logins([405], [])).toEqual({ exit: 2, statuses: ["closed-405", "refused"], announced: [undefined] })
+  expect(await logins([405, 405], [version, later])).toEqual({ exit: 2, statuses: ["closed-405", "closed-405", "refused"], announced: [undefined, version] })
+  expect(await logins([405, -408, 405, 401], [version, later])).toEqual({
+    exit: 3, statuses: ["closed-405", "online", "closed-408", "reconnecting", "closed-405", "closed-401", "device-removed"], announced: [undefined, version, version, later],
+  })
 })
 
 test("only starts each generation after open and drain, backs off on disconnect and stops on removal", async () => {

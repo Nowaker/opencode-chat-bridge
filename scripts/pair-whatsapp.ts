@@ -4,9 +4,11 @@ import { createInterface } from "node:readline/promises"
 import { Writable } from "node:stream"
 import { parseArgs } from "node:util"
 import makeWASocket, { initAuthCreds, useMultiFileAuthState } from "baileys"
-import type { AuthenticationState, SocketConfig } from "baileys"
+import type { AuthenticationState, SocketConfig, WAVersion } from "baileys"
 import baileysPackage from "baileys/package.json" with { type: "json" }
+import { dependencies } from "../package.json" with { type: "json" }
 import { silenceDedicatedConsole } from "../src/whatsapp/dedicated-console"
+import { newestVersion } from "../src/whatsapp/dedicated-provider"
 import { checkFreshStore, lockFreshStore, PairingError, publishLinkedStore } from "./pair-whatsapp-store"
 import { enroll, trackKeyWrites } from "./pair-whatsapp-session"
 import type { PairingDisplay } from "./pair-whatsapp-session"
@@ -64,13 +66,13 @@ async function askPhone(controller: AbortController): Promise<string> {
   }
 }
 
-function connect(auth: AuthenticationState) {
+function connect(auth: AuthenticationState, version?: WAVersion) {
   const discard = () => undefined
   const silent: SocketConfig["logger"] = {
     level: "silent", child: () => silent, trace: discard, debug: discard, info: discard, warn: discard, error: discard,
   }
   return makeWASocket({
-    auth, logger: silent, fireInitQueries: false, markOnlineOnConnect: false,
+    ...(version && { version }), auth, logger: silent, fireInitQueries: false, markOnlineOnConnect: false,
     syncFullHistory: false, shouldSyncHistoryMessage: () => false,
     connectTimeoutMs: 15_000, defaultQueryTimeoutMs: 15_000,
   })
@@ -115,7 +117,7 @@ async function live(path: string, qr: boolean): Promise<void> {
     const { state } = await useMultiFileAuthState(path)
     const writes = trackKeyWrites(state.keys, controller)
     try {
-      await enroll({ auth: { creds: state.creds, keys: writes.keys }, method, connect, show: showPairing, signal })
+      await enroll({ auth: { creds: state.creds, keys: writes.keys }, method, connect, newestVersion, show: showPairing, signal })
     } finally {
       await writes.seal()
     }
@@ -162,6 +164,10 @@ async function main(): Promise<void> {
   if (!path || (values.check && values.qr)) throw new PairingError(2, usage)
 
   try {
+    // A checkout that was updated without its packages would only fail on the phone, with "Couldn't link device".
+    if (!Bun.semver.satisfies(baileysPackage.version, dependencies.baileys)) {
+      throw new PairingError(3, `Baileys ${baileysPackage.version} is installed, but this checkout needs ${dependencies.baileys}. Run bun install --frozen-lockfile.`)
+    }
     const creds = initAuthCreds()
     if (creds.registered || creds.noiseKey.public.length !== 32) throw new PairingError(3, "Baileys did not initialize fresh credentials.")
     renderQr("offline-readiness")
