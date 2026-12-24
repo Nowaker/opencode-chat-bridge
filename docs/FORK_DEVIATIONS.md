@@ -339,6 +339,7 @@ something to create. The path is configuration, never a literal in source.
 - Voice notes: the Matrix and Slack connectors download the owner's audio (decrypting it in an encrypted room with the connector's own device) and hand the bytes to the relay over the same socket (`POST /v1/voice`); the relay transcribes them on the host with whisper.cpp and relays the transcript as a typed message. The audio leaves the container only for the socket.
 - A message posted before the relay registered its session is ignored, and so is an untriggered thread reply in a thread the relay does not serve.
 - `createACPClient` throws in relay mode, so no code path can start an agent in the container, and the entrypoint skips the opencode download.
+- The Matrix connector locks its storage directory (`lock` in `MATRIX_STORAGE_PATH`) for as long as it runs, and a second one on the same directory ends before it opens the key store. Two live copies of one device break its encryption, and both would answer. The lock cannot see a copy of the directory elsewhere, so move that directory to another machine rather than copying it.
 - The relay's `whatsapp` route can use its native desktop driver (opencode-tools `_lib/vibeterm-channels/whatsapp-native.ts`) or the dedicated connector below. The native driver needs no external connector:
   - It reads the WhatsApp desktop app's event journal through that app's own client module.
   - It answers through the app's reply-only grant: one `[AI] ` reply per fresh owner message, within 10 minutes.

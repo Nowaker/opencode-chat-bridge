@@ -6,7 +6,7 @@ import { isRecord, isSafeInt } from "../otp/guards"
 import { writePrivateText } from "../otp/private-files"
 import { canonicalAccountJid, DedicatedRefusal, openPrivateFile, readPrivateJson } from "./dedicated-config"
 import type { DedicatedConfig } from "./dedicated-config"
-import { tryExclusiveLock } from "./dedicated-lock"
+import { tryExclusiveLock } from "../file-lock"
 
 /** Hold the same lock file as the pairing CLI, so linking and running never overlap. */
 export function lockDedicatedAuth(authDir: string): Disposable {

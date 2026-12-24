@@ -39,6 +39,7 @@ import {
 
 import { ACPClient, type ImageContent, type PermissionRequest } from "../src"
 import { getConfig } from "../src/config"
+import { tryExclusiveLock } from "../src/file-lock"
 import { cleanACPResponse, presentACPResponse } from "../src/response-presentation"
 import { marked } from "marked"
 import {
@@ -195,6 +196,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
 
     fs.mkdirSync(STORAGE_PATH, { recursive: true })
+    this.lockStorage()
     fs.mkdirSync(CRYPTO_STORAGE_PATH, { recursive: true })
 
     let accessToken = await this.getOrCreateAccessToken()
@@ -388,6 +390,18 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   // ---------------------------------------------------------------------------
   // Authentication
   // ---------------------------------------------------------------------------
+
+  /**
+   * Two processes on one device's key store break its encryption, and both
+   * would answer, so a second one ends here. The lock lasts as long as this
+   * process.
+   */
+  private lockStorage(): void {
+    const lock = tryExclusiveLock(fs.openSync(path.join(STORAGE_PATH, "lock"), "w", 0o600))
+    if (lock === "acquired") return
+    console.error(`Error: ${STORAGE_PATH} ${lock === "held" ? "is in use by another Matrix connector" : "cannot be locked"}`)
+    process.exit(1)
+  }
 
   private async getOrCreateAccessToken(): Promise<string | null> {
     let savedToken = ""

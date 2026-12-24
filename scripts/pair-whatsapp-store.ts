@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path"
 import { BufferJSON } from "baileys"
 import type { AuthenticationCreds } from "baileys"
 import { canonicalAccountJid } from "../src/whatsapp/dedicated-config"
-import { tryExclusiveLock } from "../src/whatsapp/dedicated-lock"
+import { tryExclusiveLock } from "../src/file-lock"
 
 export class PairingError extends Error {
   constructor(readonly status: number, message: string) {
