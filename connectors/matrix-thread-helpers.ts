@@ -240,13 +240,28 @@ export function relayInboundRequest(context: MatrixEventContext, event: unknown,
   return request
 }
 
-/** A reply's body without the quoted fallback older clients prepend: `> ` lines, then a blank line. */
+/** A reply's body without the quoted fallback older clients prepend: `> <@user> ...` lines, then a blank line. */
 export function stripReplyFallback(body: string): string {
-  if (!body.startsWith("> ")) return body
+  if (!/^> (\* )?<@[^>\n]+>/.test(body)) return body
   const lines = body.split("\n")
   let index = 0
   while (index < lines.length && (lines[index] ?? "").startsWith(">")) index++
   return lines.slice(index).join("\n").trim()
+}
+
+/**
+ * A text message as its author means it: an edit's new text rather than the
+ * "* new text" for clients without edits, and a reply without the quote older
+ * clients put before it. Null for anything but text.
+ */
+export function messageText(event: unknown): string | null {
+  const content = field(event, "content")
+  const msgtype = field(content, "msgtype")
+  if (msgtype !== "m.text" && msgtype !== "m.emote" && msgtype !== "m.notice") return null
+  const edited = extractReplacedEventId(event) ? field(content, "m.new_content") : undefined
+  const body = field(isRecord(edited) ? edited : content, "body")
+  if (typeof body !== "string") return null
+  return extractReplyToEventId(event) ? stripReplyFallback(body) : body
 }
 
 /** An emoji reaction (`m.reaction`): the event it was put on and its key, or null. */

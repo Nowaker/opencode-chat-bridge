@@ -163,6 +163,24 @@ describe("creating rooms", () => {
     })
   })
 
+  test("a line is an encrypted room of its own, which only the bot and the owners may invite others to", async () => {
+    const { matrix, relay, sync } = setup()
+    relay.response = registry({ space: "!space:example.org", wanted: [{ requestId: "line:desk", kind: "line", name: "Front desk", topic: "t" }] })
+    expect(sync.isLine("!made1:example.org")).toBe(false)
+    await sync.sync()
+    expect(relay.createdCalls).toEqual([{ requestId: "line:desk", roomId: "!made1:example.org" }])
+    expect(matrix.created).toEqual([{
+      name: "Front desk", topic: "t", preset: "private_chat", visibility: "private", invite: [OWNER],
+      creation_content: { [REQUEST_STAMP]: "line:desk" },
+      power_level_content_override: { users: { [BOT]: 100, [OWNER]: 100 }, invite: 100 },
+      initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }],
+    }])
+    // Not listed in the Space, and no direct chat.
+    expect(matrix.sent).toEqual([])
+    expect(matrix.account.size).toBe(0)
+    expect([sync.isLine("!made1:example.org"), sync.allows("!made1:example.org")]).toEqual([true, true])
+  })
+
   test("wanted rooms are created once, reported, listed in the Space, and the direct chat marked direct", async () => {
     const { matrix, relay, sync } = setup()
     relay.response = registry({

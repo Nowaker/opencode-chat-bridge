@@ -328,6 +328,8 @@ describe("rich replies", () => {
     expect(stripReplyFallback("> <@bot:example.org> Q: deploy?\n> 1. Now\n\n2")).toBe("2")
     expect(stripReplyFallback("2")).toBe("2")
     expect(stripReplyFallback(">not a fallback")).toBe(">not a fallback")
+    expect(stripReplyFallback("> * <@bot:example.org> waves\n\nhi")).toBe("hi")
+    expect(stripReplyFallback("> a quote of my own\n\nyes")).toBe("> a quote of my own\n\nyes")
   })
 })
 

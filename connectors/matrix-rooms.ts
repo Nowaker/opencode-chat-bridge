@@ -6,10 +6,11 @@
  *
  * - creates each room the relay wants: the Space "Vibeterm" (owners invited),
  *   a project room inside it (encrypted at creation, `restricted` to Space
- *   members, so it shows in the Space with no invite), and the direct chat
- *   (encrypted, `is_direct`, listed in the bot's `m.direct`). Each carries its
- *   request id in its creation content, so after a crash the room already made
- *   is found and reported instead of a second one being created;
+ *   members, so it shows in the Space with no invite), the direct chat
+ *   (encrypted, `is_direct`, listed in the bot's `m.direct`), and lines
+ *   (encrypted, owners invited, outside the Space). Each carries its request
+ *   id in its creation content, so after a crash the room already made is
+ *   found and reported instead of a second one being created;
  * - lists project rooms and the configured rooms in the Space;
  * - reports each owner's membership in every registry room, and the bot
  *   leaving one;
@@ -185,6 +186,18 @@ export function createOptions(want: RoomWanted, registry: RoomsResponse, botUser
         ],
       }
     }
+    case "line":
+      return {
+        name: want.name,
+        topic: want.topic,
+        preset: "private_chat",
+        visibility: "private",
+        invite: registry.owners,
+        creation_content: creation,
+        // The preset lets any member invite others.
+        power_level_content_override: { ...powerLevels, invite: 100 },
+        initial_state: [ENCRYPTION],
+      }
     case "dm":
       return {
         preset: "trusted_private_chat",
@@ -204,6 +217,9 @@ export function boundNotice(response: Extract<RoomClaimResponse, { state: "bound
 }
 
 export class RoomSync {
+  /** Resolves once the relay's rooms have been read for the first time; until then `allows` and `isLine` say no to all of them. */
+  readonly loaded: Promise<void>
+  private markLoaded: () => void = () => {}
   private registry: RoomsResponse | null = null
   private readonly allowed = new Set<string>()
   private readonly reported = new Map<string, OwnerMembership>()
@@ -219,7 +235,9 @@ export class RoomSync {
   /** Space rooms the bot joined or tried to, by the name they had then: tried again only under a new name. */
   private readonly tried = new Map<string, string>()
 
-  constructor(private readonly options: RoomSyncOptions) {}
+  constructor(private readonly options: RoomSyncOptions) {
+    this.loaded = new Promise((resolve) => { this.markLoaded = resolve })
+  }
 
   /** A registry room this connector may act in. */
   allows(roomId: string): boolean {
@@ -228,6 +246,11 @@ export class RoomSync {
 
   registered(roomId: string): boolean {
     return this.registry?.rooms.some((room) => room.roomId === roomId) === true
+  }
+
+  /** A room for the owner and one session, where every message of the owner's counts. */
+  isLine(roomId: string): boolean {
+    return this.registry?.rooms.some((room) => room.roomId === roomId && room.kind === "line") === true
   }
 
   /** One pass, never two at once: a call while one runs waits for it. */
@@ -277,6 +300,7 @@ export class RoomSync {
     this.allowed.clear()
     for (const room of registry.rooms) if (room.kind !== "space") this.allowed.add(room.roomId)
     for (const roomId of this.allowed) if (!before.has(roomId)) this.options.allowedRoom?.(roomId)
+    this.markLoaded()
   }
 
   /** Logged once while it repeats; a rate limit also holds every pass until its wait is over. */

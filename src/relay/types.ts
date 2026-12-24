@@ -167,8 +167,11 @@ export interface NackRequest {
  * which the relay wants created, and where the owner is. The connector does
  * the Matrix work and reports back; a room's id, never its name, is what the
  * allowlists hold.
+ *
+ * A `line` is a room for the owner and one session: whatever the owner writes
+ * there prompts it, and it writes there only on purpose.
  */
-export const ROOM_KINDS = ["space", "project", "session", "dm", "questions"] as const
+export const ROOM_KINDS = ["space", "project", "session", "dm", "questions", "line"] as const
 export type RoomKind = (typeof ROOM_KINDS)[number]
 
 /** The rooms the relay asks the connector to create; `session` rooms are only ever the owner's. */
@@ -180,9 +183,9 @@ export type OwnerMembership = (typeof OWNER_MEMBERSHIPS)[number]
 export interface RoomEntry {
   roomId: string
   kind: RoomKind
-  /** The project's path (auto-created project rooms), the session id, or "". */
+  /** The project's path (auto-created project rooms), the session id, a line's key, or "". */
   key: string
-  /** The project's label, or the session id. */
+  /** The project's label, the session id, or a line's name. */
   label: string
   /** An owner's membership there is `join`. */
   ownerJoined: boolean
