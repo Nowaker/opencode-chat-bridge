@@ -7,6 +7,7 @@ import { join } from "path"
 import { apiCall, parseReceiptList, startApiServer } from "../../src/otp/api"
 import { Broker, type Profile, type Receipt } from "../../src/otp/broker"
 import { runCli } from "../../src/otp/cli"
+import { codesSwitch, type CodesStatus } from "../../src/otp/codes-switch"
 import { isRecord } from "../../src/otp/guards"
 import { parseSignatureHeader, signatureHeader, signatureMatches } from "../../src/otp/signature"
 import { openStore } from "../../src/otp/store"
@@ -145,7 +146,7 @@ class Harness {
   logs: string[] = []
   private running: Running | null = null
 
-  constructor(readonly dir: string = scratch(), private readonly profiles: Record<string, Profile> = {}) {
+  constructor(readonly dir: string = scratch(), private readonly profiles: Record<string, Profile> = {}, private readonly switchCommand?: ReturnType<typeof codesSwitch>) {
     this.runtime = join(dir, "run")
     mkdirSync(this.runtime, { recursive: true, mode: 0o700 })
     this.socket = join(dir, "state", "broker.sock")
@@ -173,7 +174,7 @@ class Harness {
 
   start(): void {
     const db = openStore(this.dbPath)
-    const broker = new Broker(db, { now: () => this.clock, profiles: () => this.profiles })
+    const broker = new Broker(db, { now: () => this.clock, profiles: () => this.profiles, codesSwitch: this.switchCommand, log: (line) => this.logs.push(line) })
     this.running = {
       db,
       broker,
@@ -262,6 +263,152 @@ class Harness {
     return defined((await this.receipts()).find((r) => r.deliveryId === deliveryId), `the receipt of ${deliveryId}`)
   }
 }
+
+function switchFixture(limits?: { stopMs: number }) {
+  const dir = scratch()
+  const script = join(dir, "switch.ts")
+  const calls = join(dir, "calls")
+  writeFileSync(calls, "")
+  writeFileSync(script, `import { appendFileSync, readFileSync } from "fs"
+appendFileSync("calls", JSON.stringify(process.argv.slice(2)) + "\\n")
+const { output, exit, hang } = JSON.parse(readFileSync("answer", "utf8"))
+if (hang) setInterval(() => {}, 1000)
+else { console.log(JSON.stringify(output)); process.exit(exit) }
+`)
+  const h = new Harness(dir, {}, codesSwitch(script, limits))
+  const answer = (output: unknown, exit = 0, hang = false) => writeFileSync(join(dir, "answer"), JSON.stringify({ output, exit, hang }))
+  const state = (state: CodesStatus["state"], since: number | null = null) => answer({
+    state, since: since === null ? null : new Date(since).toISOString(), by: null, alreadyOut: null, unconfirmed: [], extra: true,
+  })
+  state("on", T0 - SECOND)
+  const phone = (route: "state" | "stop", options: { version?: number; ts?: number; key?: string; id?: string; method?: string } = {}) => {
+    const ts = options.ts ?? h.clock
+    const raw = JSON.stringify({ version: options.version ?? 1, ts_ms: ts, ...(route === "stop" ? { stop_id: options.id ?? crypto.randomUUID() } : {}) })
+    return h.postRaw(raw, { "x-smsforward-signature": signatureHeader(options.key ?? KEY, new TextEncoder().encode(raw), ts) }, options.method, new URL(`/v1/login-codes/${route}`, h.url).href)
+  }
+  return { h, script, state, answer, phone, calls: () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map(parseJson) }
+}
+
+const requestArgs = ["request", "--service", "synthetic", "--account", "synthetic@example.test", "--sender", SENDER_A, "--test"]
+
+describe("login codes switch", () => {
+  for (const [state, exit] of [["on", 0], ["off", 7], ["stopping", 7], ["unknown", 0]] as const) {
+    test(`request when the switch reads ${state}`, async () => {
+      const f = switchFixture()
+      f.state(state)
+      expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(exit)
+      expect(f.calls()).toEqual([["--status", "--json"]])
+    })
+  }
+
+  test("absent configuration keeps the old API; missing script is unknown", async () => {
+    const h = new Harness()
+    expect((await h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
+    for (const route of ["state", "stop"]) {
+      expect((await h.postRaw("{}", {}, "POST", new URL(`/v1/login-codes/${route}`, h.url).href)).status).toBe(404)
+    }
+    const f = switchFixture()
+    rmSync(f.script)
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
+    expect((await f.phone("state")).json).toEqual({ state: "unknown", since: null, by: null, alreadyOut: null, unconfirmed: [] })
+  })
+
+  for (const moment of ["arrival", "claim", "repeat claim"]) {
+    test(`a fresh stop at ${moment} leaves no code in the database`, async () => {
+      const f = switchFixture()
+      const id = await f.h.request(SESSION_A, "--service", "synthetic", "--sender", SENDER_A)
+      if (moment === "arrival") f.state("off", T0)
+      const event = await f.h.phone({ capturedAt: T0 })
+      expect(event.status).toBe(200)
+      if (moment === "arrival") {
+        expect(await f.h.receipt(event.value.delivery_id)).toMatchObject({ state: "unmatched", reason: "codes_stopped" })
+      } else {
+        if (moment === "repeat claim") expect((await f.h.cli(SESSION_A, "claim", id)).code).toBe(0)
+        f.state("off", T0)
+        const result = await f.h.cli(SESSION_A, "claim", id, "--out", join(f.h.dir, "new-code"))
+        expect(result.code).toBe(7)
+        expect(existsSync(join(f.h.dir, "new-code"))).toBe(false)
+      }
+      expect(f.h.db.query("SELECT code FROM events").get()).toEqual({ code: null })
+    })
+  }
+
+  test("the periodic check wakes a waiting claim and stop survives until a newer on", async () => {
+    const f = switchFixture()
+    const id = await f.h.request(SESSION_A, "--service", "synthetic", "--sender", SENDER_A)
+    const reachedWait = Promise.withResolvers<void>()
+    const changed = f.h.broker.changed.bind(f.h.broker)
+    spyOn(f.h.broker, "changed").mockImplementation((ms) => { reachedWait.resolve(); return changed(ms) })
+    const waiting = f.h.cli(SESSION_A, "wait", id, "--timeout", "3s")
+    await reachedWait.promise
+    f.state("off", T0 - SECOND)
+    await f.h.broker.checkActiveCodes()
+    expect(await waiting).toMatchObject({ code: 7, out: [] })
+    f.h.restart()
+    f.state("unknown")
+    for (const args of [requestArgs, ["resend", id], ["claim", id], ["wait", id]]) {
+      const result = await f.h.cli(SESSION_A, ...args)
+      expect(result.code).toBe(7)
+      expect(result.err[0]?.trim()).toBeTruthy()
+    }
+    expect((await f.h.cli(null, "status")).out[0]).toMatch(/^stopped since=\S+ by=-$/)
+    expect(parseJson((await f.h.cli(null, "status", "--json")).out[0])).toEqual([expect.objectContaining({ state: "cancelled", closeReason: "codes_stopped" })])
+    for (const stale of [T0 - 2 * SECOND, null]) {
+      f.state("on", stale)
+      expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(7)
+    }
+    f.state("on", T0)
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
+    expect((await f.h.cli(SESSION_A, "claim", id)).code).toBe(4)
+  })
+
+  for (const route of ["state", "stop"] as const) {
+    test(`${route} validates the signed request before running anything`, async () => {
+      const f = switchFixture()
+      const id = crypto.randomUUID()
+      for (const [options, status] of [[{ key: "wrong" }, 401], [{ ts: T0 - 301 * SECOND }, 401], [{ version: 2 }, 400], [{ method: "GET" }, 404], ...(route === "stop" ? [[{ id: "bad" }, 400] as const] : [])] as const) {
+        const result = await f.phone(route, options)
+        expect(result.status).toBe(status)
+        expect(isRecord(result.json) && typeof result.json.error === "string" && result.json.error.length > 0).toBe(true)
+      }
+      expect(f.calls()).toEqual([])
+      if (route === "stop") f.state("stopping", T0)
+      const result = await f.phone(route, { id })
+      expect(result.status).toBe(200)
+      expect(result.json).toEqual({ state: route === "stop" ? "stopping" : "on", since: new Date(route === "stop" ? T0 : T0 - SECOND).toISOString(), by: null, alreadyOut: null, unconfirmed: [] })
+      expect(f.calls()).toEqual([route === "stop" ? ["--json", "--id", id, "--from", "SMS Forward"] : ["--status", "--json"]])
+      if (route === "stop") {
+        f.state("on", T0 + SECOND)
+        expect((await f.phone("stop", { id })).status).toBe(200)
+        expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
+      }
+    })
+  }
+
+  test("state preserves the wire's timestamp precision, label and already-out count", async () => {
+    const f = switchFixture()
+    for (const since of ["2026-10-19T18:00Z", "2026-10-19T18:00:00.123456Z"]) {
+      const status = { state: "off", since, by: "x".repeat(200), alreadyOut: Number.MAX_SAFE_INTEGER, unconfirmed: [] }
+      f.answer(status)
+      const response = await f.phone("state")
+      expect(response.status).toBe(200)
+      expect(response.json).toEqual(status)
+    }
+  })
+
+  for (const mode of ["exit", "missing", "timeout"]) {
+    test(`phone stop still stops texted codes when command fails: ${mode}`, async () => {
+      const f = switchFixture({ stopMs: 250 })
+      if (mode === "missing") rmSync(f.script)
+      else f.answer({ error: "Synthetic failure" }, 1, mode === "timeout")
+      const result = await f.phone("stop")
+      expect(result.status).toBe(503)
+      expect(isRecord(result.json) && typeof result.json.error === "string" && result.json.error.length > 0).toBe(true)
+      expect(f.h.broker.codesStopped()).toEqual({ since: T0, by: "SMS Forward" })
+      expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(7)
+    })
+  }
+})
 
 describe("webhook signature", () => {
   test("verifies the raw bytes, including org.json's \\/ escapes", async () => {

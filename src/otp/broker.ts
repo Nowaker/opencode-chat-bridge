@@ -15,6 +15,7 @@
 
 import type { Database } from "bun:sqlite"
 import { randomBytes } from "crypto"
+import type { CodesStatus, SwitchResult } from "./codes-switch"
 import { captureTime, contentHash, type CaptureTime, type WebhookEvent } from "./event"
 import { nullable, record, strings, text } from "./guards"
 import { checkPattern, DEFAULT_CODE_PATTERN, extractCode, hasHints, hintFailures, leaseKeys, normalizeSender, type Hints } from "./match"
@@ -113,7 +114,7 @@ export interface Receipt {
 }
 
 export class BrokerError extends Error {
-  constructor(message: string, readonly kind: "invalid" | "not_found" | "forbidden" | "closed") {
+  constructor(message: string, readonly kind: "invalid" | "not_found" | "forbidden" | "closed" | "stopped") {
     super(message)
     this.name = "BrokerError"
   }
@@ -226,13 +227,86 @@ export class Broker {
   private readonly profiles: () => Record<string, Profile>
   private readonly waiters = new Set<() => void>()
   private stopped = false
+  private checkingCodes = false
+  private unreadableCodes = false
+  readonly codesSwitch?: (stopId?: string) => Promise<SwitchResult>
+  private readonly log: (line: string) => void
 
   constructor(
     readonly db: Database,
-    options: { now?: () => number; profiles?: () => Record<string, Profile> } = {},
+    options: { now?: () => number; profiles?: () => Record<string, Profile>; codesSwitch?: (stopId?: string) => Promise<SwitchResult>; log?: (line: string) => void } = {},
   ) {
     this.now = options.now ?? Date.now
     this.profiles = options.profiles ?? (() => ({}))
+    this.codesSwitch = options.codesSwitch
+    this.log = options.log ?? console.log
+  }
+
+  codesStopped(): { since: number; by: string | null } | null {
+    if (!this.codesSwitch) return null
+    return this.db.query<{ since: number; by: string | null }, []>("SELECT since, by FROM codes_stop WHERE id = 1").get()
+  }
+
+  private requireCodes(): void {
+    const stop = this.codesStopped()
+    if (!stop) return
+    const by = stop.by ? ` by ${stop.by.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ")}` : ""
+    throw new BrokerError(`Login codes have been stopped${by} since ${new Date(stop.since).toISOString()}; only the owner can turn them on again, so do not look for another way to get a code.`, "stopped")
+  }
+
+  applyCodesStatus(status: CodesStatus): void {
+    if (status.state === "unknown") return
+    const previous = this.codesStopped()
+    const now = this.now()
+    const since = status.since === null ? null : Date.parse(status.since)
+    if (status.state === "on") {
+      if (previous && since !== null && since > previous.since) {
+        this.db.run("DELETE FROM codes_stop WHERE id = 1")
+        this.log("[OTP] login codes on again")
+      }
+      return
+    }
+    const start = Math.min(since ?? now, now)
+    if (previous && previous.since >= start) return
+    const { requests, codes } = this.db.transaction(() => {
+      this.db.run("INSERT OR REPLACE INTO codes_stop (id, since, by) VALUES (1, ?, ?)", [start, status.by])
+      const requests = this.db.run(`UPDATE requests SET state = 'cancelled', closed_at = ?, close_reason = 'codes_stopped',
+        hints = NULL, lease_keys = '[]' WHERE state = 'open'`, [now]).changes
+      const codes = this.db.run("UPDATE events SET code = NULL WHERE code IS NOT NULL").changes
+      return { requests, codes }
+    })()
+    this.db.run("PRAGMA wal_checkpoint(TRUNCATE)")
+    this.notify()
+    this.log(`[OTP] login codes stopped: cancelled ${requests} request(s), cleared ${codes} code(s)`)
+  }
+
+  async refreshCodes(stopId?: string): Promise<SwitchResult | undefined> {
+    if (!this.codesSwitch) return
+    const result = await this.codesSwitch(stopId)
+    if (result.reason && !this.unreadableCodes) this.log(`[OTP] login codes switch unreadable: ${result.reason}`)
+    this.unreadableCodes = result.status.state === "unknown"
+    if (stopId && this.unreadableCodes) {
+      this.applyCodesStatus({ state: "off", since: null, by: "SMS Forward", alreadyOut: null, unconfirmed: [] })
+    } else {
+      this.applyCodesStatus(result.status)
+    }
+    if (stopId) this.log(`[OTP] phone stop id=${stopId} outcome=${result.status.state}`)
+    return result
+  }
+
+  hasOpenRequests(): boolean {
+    return this.db.query("SELECT 1 FROM requests WHERE state = 'open' AND expires_at >= ? LIMIT 1").get(this.now()) !== null
+  }
+
+  async checkActiveCodes(): Promise<void> {
+    if (!this.codesSwitch || this.checkingCodes) return
+    if (!this.hasOpenRequests() && this.db.query("SELECT 1 FROM events WHERE code IS NOT NULL LIMIT 1").get() === null) return
+    this.checkingCodes = true
+    try {
+      await this.refreshCodes()
+    } finally {
+      this.checkingCodes = false
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -280,6 +354,7 @@ export class Broker {
   /** Eligibility (section 2) against the requests open at arrival. */
   private decide(event: WebhookEvent, time: CaptureTime): Decision {
     const none = { requestId: null, code: null, links: [] }
+    if (this.codesStopped()) return { state: "unmatched", reason: "codes_stopped", ...none }
     if (time.clockAnomaly) return { state: "unmatched", reason: "clock_anomaly", ...none }
     const open = this.db
       .query<RequestRow, [number]>("SELECT * FROM requests WHERE state = 'open' AND test = ? ORDER BY created_at")
@@ -349,6 +424,7 @@ export class Broker {
   // ---------------------------------------------------------------------------
 
   createRequest(input: RequestInput): CreateOutcome {
+    this.requireCodes()
     const now = this.now()
     if (!SESSION.test(input.session)) throw new BrokerError("session is not a session id", "invalid")
     if (!SERVICE.test(input.service)) throw new BrokerError("service must match [a-z0-9][a-z0-9_.-]*", "invalid")
@@ -409,6 +485,7 @@ export class Broker {
 
   /** The requester asked the service for a new code: codes captured before now no longer count. */
   resend(requestId: string, session: string): { notBefore: number } {
+    this.requireCodes()
     const now = this.now()
     const result = this.db.transaction(() => {
       this.expireDue(now)
@@ -459,7 +536,8 @@ export class Broker {
    * code; two distinct codes since the latest resend, or any candidate that was
    * ambiguous between requests, make the request ambiguous.
    */
-  claim(requestId: string, session: string): ClaimOutcome {
+  private claim(requestId: string, session: string): ClaimOutcome {
+    this.requireCodes()
     const now = this.now()
     const outcome = this.db.transaction((): ClaimOutcome => {
       this.expireDue(now)
@@ -487,6 +565,12 @@ export class Broker {
   async claimWait(requestId: string, session: string, waitMs: number): Promise<ClaimOutcome> {
     const deadline = Date.now() + waitMs
     for (;;) {
+      this.requireCodes()
+      if (this.codesSwitch) {
+        const row = this.ownRequest(requestId, session)
+        const held = this.db.query("SELECT 1 FROM events WHERE request_id = ? AND code IS NOT NULL LIMIT 1").get(row.request_id)
+        if (held && (row.state === "open" || row.state === "claimed")) await this.refreshCodes()
+      }
       const outcome = this.claim(requestId, session)
       if (outcome.status !== "pending") return outcome
       const remaining = deadline - Date.now()
