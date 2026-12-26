@@ -923,7 +923,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     let lastError = ""
     while (!this.stopping) {
       try {
-        const batch = await this.relay!.outbox("matrix", RELAY_OUTBOX_WAIT_MS, { reactions: true, redactions: true, stream: this.runId, syncedMs: this.syncedMs() })
+        const batch = await this.relay!.outbox("matrix", RELAY_OUTBOX_WAIT_MS, { reactions: true, redactions: true, edits: true, stream: this.runId, syncedMs: this.syncedMs() })
         if (lastError) {
           this.log("[RELAY] outbox reachable again")
           lastError = ""
@@ -1000,6 +1000,16 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       content.format = "org.matrix.custom.html"
       // A relay post keeps its line breaks: a question's header, text and options are separate lines.
       content.formatted_body = matrixHtml(body, { breaks: true })
+    }
+    if (item.kind === "edit") {
+      if (!item.replyToEventId) throw new NothingToSend("it names no post to change")
+      return this.sendRelayEvent(item, "m.room.message", {
+        // Shown only by a client that knows no edits. With the whole text here too, a long question would pass the 64 KB a homeserver takes for one event.
+        msgtype: content.msgtype,
+        body: "* (changed)",
+        "m.new_content": content,
+        "m.relates_to": { rel_type: "m.replace", event_id: item.replyToEventId },
+      })
     }
     if (item.threadRootId) {
       content["m.relates_to"] = buildThreadRelation(item.threadRootId, item.replyToEventId || item.threadRootId)

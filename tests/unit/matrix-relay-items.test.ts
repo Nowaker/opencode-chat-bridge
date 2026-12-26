@@ -70,3 +70,28 @@ describe("a mark that replaces another", () => {
     expect(told).toEqual([["ack", "obx_1", "$new"]])
   })
 })
+
+describe("a post that has to say something else", () => {
+  test("is changed in place, under the item's own transaction, and the change acknowledges it", async () => {
+    const { requests, told, deliver } = setup()
+    await deliver(item({ kind: "edit", text: "**Q1** · Deploy now?" }))
+    expect(requests).toEqual([{
+      method: "PUT",
+      path: "/_matrix/client/v3/rooms/!room%3Aexample.org/send/m.room.message/aibr-obx_1",
+      body: {
+        msgtype: "m.text",
+        body: "* (changed)",
+        "m.new_content": expect.objectContaining({ msgtype: "m.text", body: "**Q1** · Deploy now?" }),
+        "m.relates_to": { rel_type: "m.replace", event_id: "$post" },
+      },
+    }])
+    expect(told).toEqual([["ack", "obx_1", "$event1"]])
+  })
+
+  test("that names no post is given up without a request", async () => {
+    const { requests, told, deliver } = setup()
+    await deliver(item({ kind: "edit", replyToEventId: "", text: "Deploy now?" }))
+    expect(requests).toEqual([])
+    expect(told).toEqual([["nack", "obx_1", "it names no post to change", true]])
+  })
+})

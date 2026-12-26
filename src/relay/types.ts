@@ -132,16 +132,19 @@ export interface OutboxItem {
   roomId: string
   /** "" posts top-level. */
   threadRootId: string
-  /** The event a threaded post names as its in-reply-to fallback; with no thread, the message a top-level post replies to. */
+  /** The event a threaded post names as its in-reply-to fallback; with no thread, the message a top-level post replies to; for an edit, the post it changes. */
   replyToEventId: string
   text: string
   /**
    * `attention` is an item of the attention inbox; a reply in its thread
    * answers it. `redaction` takes the bot's reaction `redacts` back and puts
    * nothing in its place, offered only to a connector that asked for
-   * redactions; it is acknowledged with the redaction's own event id.
+   * redactions; it is acknowledged with the redaction's own event id. `edit`
+   * puts `text` in the place of what the bot's own post `replyToEventId`
+   * says, which notifies nobody, and is offered only to a connector that
+   * asked for edits.
    */
-  kind: "reply" | "notice" | "attention" | "reaction" | "redaction"
+  kind: "reply" | "notice" | "attention" | "reaction" | "redaction" | "edit"
   /** A reaction: the bot's earlier reaction in the same place, to redact once this one is sent. A redaction: the one it takes back. */
   redacts?: string
   /** The `replyBy` of the message this answers, when it had one. */

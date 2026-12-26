@@ -201,7 +201,7 @@ describe("what the relay hears of typing and syncs", () => {
     })
     const first = poll()
     void call("runRelayOutbox")
-    const says = { reactions: true, redactions: true, stream: expect.any(String) }
+    const says = { reactions: true, redactions: true, edits: true, stream: expect.any(String) }
     expect(await first).toEqual(says)
     matrix.syncObserver?.synced(5_000)
     expect(await poll()).toEqual({ ...says, syncedMs: 5_000 })
@@ -251,8 +251,8 @@ describe("what the relay hears of typing and syncs", () => {
       urls.push(String(url))
       return Response.json({ items: [], typingRooms: [] })
     }, { preconnect: () => {} }))
-    await client.outbox("matrix", 8_000, { reactions: true, redactions: true, stream: "run-a", syncedMs: 5_000 })
+    await client.outbox("matrix", 8_000, { reactions: true, redactions: true, edits: true, stream: "run-a", syncedMs: 5_000 })
     await client.outbox("slack", 8_000)
-    expect(urls).toEqual(["http://relay/v1/outbox?route=matrix&waitMs=8000&reactions=1&redactions=1&stream=run-a&syncedMs=5000", "http://relay/v1/outbox?route=slack&waitMs=8000"])
+    expect(urls).toEqual(["http://relay/v1/outbox?route=matrix&waitMs=8000&reactions=1&redactions=1&edits=1&stream=run-a&syncedMs=5000", "http://relay/v1/outbox?route=slack&waitMs=8000"])
   })
 })
