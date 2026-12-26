@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { MatrixConnector } from "../../connectors/matrix"
 import type { OutboxItem } from "../../src/relay/types"
 
@@ -7,13 +7,15 @@ const ROOM = "!room:example.org"
 /** The connector's own delivery, with a homeserver and a relay that only record. */
 function setup() {
   const requests: Array<{ method: string; path: string; body: unknown }> = []
-  const answers: Array<Record<string, unknown> | Error> = []
+  const answers: Array<Record<string, unknown> | Error | Promise<Record<string, unknown>>> = []
   const told: unknown[][] = []
+  const firstRequest = Promise.withResolvers<void>()
   const connector = new MatrixConnector()
   Object.assign(connector, {
     matrix: {
       doRequest: async (method: string, path: string, _query: unknown, body: unknown) => {
         requests.push({ method, path, body })
+        firstRequest.resolve()
         const answer = answers.shift() ?? { event_id: `$event${requests.length}` }
         if (answer instanceof Error) throw answer
         return answer
@@ -25,7 +27,7 @@ function setup() {
     },
   })
   const deliver = (item: OutboxItem): Promise<void> => Reflect.get(connector, "deliverRelayItem").call(connector, item)
-  return { requests, answers, told, deliver }
+  return { requests, answers, told, deliver, firstRequest: firstRequest.promise }
 }
 
 function item(overrides: Partial<OutboxItem>): OutboxItem {
@@ -72,6 +74,34 @@ describe("a mark that replaces another", () => {
 })
 
 describe("a post that has to say something else", () => {
+  test("a timed-out edit releases ordinary work and retries the same Matrix transaction", async () => {
+    const { requests, answers, told, deliver, firstRequest } = setup()
+    const deadline = new AbortController()
+    const first = Promise.withResolvers<Record<string, unknown>>()
+    answers.push(first.promise)
+    const timer = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal)
+    const edit = item({ kind: "edit", text: "Updated" })
+    try {
+      const pending = deliver(edit)
+      await firstRequest
+      const report = Promise.race([pending.then(() => true), new Promise<false>((resolve) => setImmediate(() => resolve(false)))])
+      deadline.abort()
+      expect(await report).toBe(true)
+      expect(timer).toHaveBeenCalledWith(10_000)
+      expect(told.map(([method, id, _error, definite]) => [method, id, definite])).toEqual([["nack", edit.outboxId, false]])
+      await deliver(item({ kind: "attention", outboxId: "obx_next", txnId: "aibr-obx_next", text: "New question" }))
+      first.resolve({ event_id: "$first" })
+      timer.mockRestore()
+      answers.push({ event_id: "$first" })
+      await deliver(edit)
+      expect(requests.map(({ path }) => path.split("/").at(-1))).toEqual([edit.txnId, "aibr-obx_next", edit.txnId])
+      expect(told.slice(1)).toEqual([["ack", "obx_next", "$event2"], ["ack", edit.outboxId, "$first"]])
+    } finally {
+      first.resolve({ event_id: "$first" })
+      timer.mockRestore()
+    }
+  })
+
   test("is changed in place, under the item's own transaction, and the change acknowledges it", async () => {
     const { requests, told, deliver } = setup()
     await deliver(item({ kind: "edit", text: "**Q1** · Deploy now?" }))

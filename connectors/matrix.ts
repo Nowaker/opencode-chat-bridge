@@ -948,8 +948,13 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
   private async deliverRelayItem(item: OutboxItem): Promise<void> {
     let chatEventId: string
+    const deadline = item.kind === "edit" ? AbortSignal.timeout(10_000) : undefined
+    const timedOut = Promise.withResolvers<never>()
+    const expire = () => timedOut.reject(deadline?.reason)
+    deadline?.addEventListener("abort", expire, { once: true })
     try {
-      chatEventId = await this.sendRelayItem(item)
+      const send = this.sendRelayItem(item, deadline)
+      chatEventId = await (deadline ? Promise.race([send, timedOut.promise]) : send)
     } catch (err) {
       const status = (err as { statusCode?: unknown })?.statusCode
       // A 4xx other than rate limiting is a refusal that a retry cannot fix.
@@ -958,9 +963,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       const definite = err instanceof NothingToSend || (typeof status === "number" && status >= 400 && status < 500 && status !== 429)
       const message = err instanceof Error ? err.message : String(err)
       this.logError(`[RELAY] post ${item.outboxId} failed${definite ? " (refused)" : ""}: ${message}`)
-      await this.relay!.nack(item.outboxId, message, definite)
+      const nack = this.relay!.nack(item.outboxId, message, definite)
         .catch((nackErr) => this.logError(`[RELAY] nack of ${item.outboxId} failed:`, nackErr))
+      if (!deadline?.aborted) await nack
       return
+    } finally {
+      deadline?.removeEventListener("abort", expire)
     }
     this.log(`[RELAY] posted ${item.outboxId} as ${chatEventId}`)
     await this.relay!.ack(item.outboxId, chatEventId)
@@ -991,7 +999,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
    * again after a lost acknowledgement returns the first event; the SDK mints a
    * fresh id on every call, which would make that retry a second message.
    */
-  private async sendRelayItem(item: OutboxItem): Promise<string> {
+  private async sendRelayItem(item: OutboxItem, deadline?: AbortSignal): Promise<string> {
     // In cleartext, as Element sends its own reactions: the emoji is a status, never chat content.
     if (item.kind === "reaction") return this.sendRelayEvent(item, "m.reaction", relayReactionContent(item), false)
     if (item.kind === "redaction") {
@@ -1013,7 +1021,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         body: "* (changed)",
         "m.new_content": content,
         "m.relates_to": { rel_type: "m.replace", event_id: item.replyToEventId },
-      })
+      }, true, deadline)
     }
     if (item.threadRootId) {
       content["m.relates_to"] = buildThreadRelation(item.threadRootId, item.replyToEventId || item.threadRootId)
@@ -1025,7 +1033,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   /** One event under the item's transaction id, encrypted in an encrypted room unless `encrypt` is false. */
-  private async sendRelayEvent(item: OutboxItem, type: string, content: Record<string, unknown>, encrypt = true): Promise<string> {
+  private async sendRelayEvent(item: OutboxItem, type: string, content: Record<string, unknown>, encrypt = true, deadline?: AbortSignal): Promise<string> {
     const matrix = this.matrix!
     let eventType = type
     let payload: unknown = content
@@ -1035,6 +1043,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
     const path = `/_matrix/client/v3/rooms/${encodeURIComponent(item.roomId)}/send/` +
       `${encodeURIComponent(eventType)}/${encodeURIComponent(item.txnId)}`
+    deadline?.throwIfAborted()
     return sentEventId(await matrix.doRequest("PUT", path, null, payload))
   }
 
