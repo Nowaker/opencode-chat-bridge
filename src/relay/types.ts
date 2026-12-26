@@ -142,6 +142,12 @@ export interface OutboxItem {
    * redactions; it is acknowledged with the redaction's own event id.
    */
   kind: "reply" | "notice" | "attention" | "reaction" | "redaction"
+  /**
+   * An `attention` post that must not ring: Matrix gets it as a notice. In
+   * everything else it is a post like any other. A connector that does not
+   * know this sends an ordinary message, which rings.
+   */
+  silent?: true
   /** A reaction: the bot's earlier reaction in the same place, to redact once this one is sent. A redaction: the one it takes back. */
   redacts?: string
   /** The `replyBy` of the message this answers, when it had one. */

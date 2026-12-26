@@ -995,7 +995,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       return this.redact(item.roomId, item.redacts, item.txnId)
     }
     const body = this.safeOutboundText(item.text)
-    const content: Record<string, unknown> = { msgtype: item.kind === "notice" ? "m.notice" : "m.text", body }
+    // Phones make no sound for a notice.
+    const content: Record<string, unknown> = { msgtype: item.kind === "notice" || item.silent ? "m.notice" : "m.text", body }
     if (FORMAT_HTML) {
       content.format = "org.matrix.custom.html"
       // A relay post keeps its line breaks: a question's header, text and options are separate lines.
