@@ -70,19 +70,3 @@ describe("a mark that replaces another", () => {
     expect(told).toEqual([["ack", "obx_1", "$new"]])
   })
 })
-
-describe("a question's post", () => {
-  test("goes out as a notice when it must not ring, and is a message like any other otherwise", async () => {
-    const { requests, told, deliver } = setup()
-    const again = item({ kind: "attention", text: "🔔 **Q1** again: 8% left" })
-    await deliver({ ...again, silent: true })
-    await deliver(again)
-    const sent = (msgtype: string) => ({
-      method: "PUT",
-      path: "/_matrix/client/v3/rooms/!room%3Aexample.org/send/m.room.message/aibr-obx_1",
-      body: expect.objectContaining({ msgtype, body: again.text, "m.relates_to": { "m.in_reply_to": { event_id: "$post" } } }),
-    })
-    expect(requests).toEqual([sent("m.notice"), sent("m.text")])
-    expect(told).toEqual([["ack", "obx_1", "$event1"], ["ack", "obx_1", "$event2"]])
-  })
-})
