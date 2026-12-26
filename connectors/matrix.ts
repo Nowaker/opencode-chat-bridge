@@ -129,8 +129,10 @@ import { hierarchyNext, RoomSync, spaceChildren, type MatrixRoomsPort } from "./
 const RELAY_SOCKET = process.env.RELAY_SOCKET || ""
 const RELAY_INBOUND_DELAYS_MS = [1_000, 3_000, 10_000, 30_000, 60_000]
 const RELAY_OUTBOX_WAIT_MS = 8_000
-/** How long a message waits for the typing transitions before it to reach the relay; then it goes on unmeasured. */
+/** How long a message waits, each time it is tried, for the typing transitions before it to reach the relay. */
 const TYPING_FENCE_MS = 2_000
+/** The wait before a typing transition the relay did not take is sent again. */
+const TYPING_RETRY_MS = 1_000
 const TYPING_TIMEOUT_MS = 30_000
 const TYPING_REFRESH_MS = 20_000
 /** How often the relay's room registry is read again; invites and membership events also trigger it. */
@@ -163,6 +165,13 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private stopping = false
   private typingRooms = new Map<string, number>()
   private typingForwarder: TypingForwarder | null = null
+  /** This run of the connector, named in its typing reports and its polls: the relay tells runs apart by it. */
+  private readonly runId = crypto.randomUUID()
+  /** When the last sync that was processed had been asked for: every event the homeserver had by then has reached its handler. */
+  private syncAskedMs: number | undefined
+  /** Events whose handler is not done, so the relay may not have them, by when they were sent. */
+  private readonly underway = new Map<object, number>()
+  private inboundDelaysMs = RELAY_INBOUND_DELAYS_MS
   private roomSync: RoomSync | null = null
   /** The wait before a message that could not be decrypted is tried once more: its key may have come late. */
   private decryptAgainMs = 10_000
@@ -230,15 +239,15 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
     this.matrix.on("room.failed_decryption", (roomId: string, event: any, error: Error) => {
       this.log(`[CRYPTO] Failed to decrypt in ${roomId}: ${error.message}`)
-      void this.handleUndecryptable(roomId, event)
+      void this.track(event, this.handleUndecryptable(roomId, event))
     })
 
     this.matrix.on("room.encrypted_event", (_roomId: string, event: any) => this.encryptedRelations.remember(event))
-    this.matrix.on("room.message", (roomId: string, event: any) => this.handleRoomMessage(roomId, this.encryptedRelations.restore(event)))
+    this.matrix.on("room.message", (roomId: string, event: any) => this.track(event, this.handleRoomMessage(roomId, this.encryptedRelations.restore(event))))
     if (this.relay) this.roomSync = this.startRoomSync(matrix, this.relay, botUserId)
     // Reactions answer the relay's question posts; only relay mode has any.
     this.matrix.on("room.event", (roomId: string, event: any) => {
-      if (this.relay && event?.type === "m.reaction") void this.handleReaction(roomId, this.encryptedRelations.restore(event))
+      if (this.relay && event?.type === "m.reaction") void this.track(event, this.handleReaction(roomId, this.encryptedRelations.restore(event)))
       if (event?.type === "m.room.member") void this.roomSync?.memberEvent(roomId, event)
     })
     this.matrix.on("room.leave", (roomId: string) => void this.roomSync?.left(roomId))
@@ -771,14 +780,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
   /**
    * Received typing goes to the relay for activity time, owner only, in
-   * allowlisted rooms; the bot itself never counts. Best effort: a lost
-   * transition makes the relay close that episode as incomplete, which is
-   * the honest outcome.
+   * allowlisted rooms; the bot itself never counts.
    */
   private observeTyping(matrix: TypingAwareClient, relay: RelayClient, botUserId: string): void {
     let lastError = ""
     const forwarder = new TypingForwarder({
-      stream: crypto.randomUUID(),
+      stream: this.runId,
       botUserId,
       rooms: ALLOWED_ROOMS,
       users: ALLOWED_USERS,
@@ -792,14 +799,31 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         if (message !== lastError) this.logError(`[RELAY] typing not forwarded: ${message}`)
         lastError = message
       },
+      pause: () => Bun.sleep(TYPING_RETRY_MS),
       now: Date.now,
     })
     forwarder.start()
     this.typingForwarder = forwarder
-    matrix.typingObserver = {
-      typing: (roomId, userIds) => forwarder.observe(roomId, userIds),
+    matrix.syncObserver = {
+      typing: (sets) => forwarder.sync(sets),
       failed: (error) => this.logError(`[RELAY] received typing dropped: ${error instanceof Error ? error.name : typeof error}`),
+      synced: (askedMs) => { this.syncAskedMs = askedMs },
     }
+  }
+
+  private async track(event: any, handled: Promise<void>): Promise<void> {
+    this.underway.set(event, event.origin_server_ts)
+    try {
+      await handled
+    } finally {
+      this.underway.delete(event)
+    }
+  }
+
+  /** The relay has everything that was sent or typed before this; undefined until the first sync. */
+  private syncedMs(): number | undefined {
+    if (this.syncAskedMs === undefined) return undefined
+    return Math.min(this.syncAskedMs, this.typingForwarder?.oldestMs() ?? Infinity, ...this.underway.values())
   }
 
   private async logRelayHealth(): Promise<void> {
@@ -852,7 +876,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
     const forwarding = {
       relay: this.relay!,
-      delaysMs: RELAY_INBOUND_DELAYS_MS,
+      delaysMs: this.inboundDelaysMs,
       log: (line: string) => this.log(line),
       warn: (text: string) => this.notDelivered(context, event, text),
       stopping: () => this.stopping,
@@ -864,9 +888,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private async forwardToRelay(context: MatrixEventContext, event: any, query: string, implicit: boolean, extra: Partial<InboundRequest> = {}): Promise<void> {
     const request = relayInboundRequest(context, event, query, implicit, Date.now())
     Object.assign(request, extra)
-    const typingWatermark = await this.typingForwarder?.fence(context.roomId, context.sender, TYPING_FENCE_MS)
-    if (typingWatermark) request.typingWatermark = typingWatermark
+    const typing = this.typingForwarder?.fence(context.roomId, context.sender)
+    if (typing?.watermark) request.typingWatermark = typing.watermark
     for (let attempt = 0; ; attempt++) {
+      await typing?.passed(TYPING_FENCE_MS)
       try {
         const result = await this.relay!.inbound(request)
         const detail = [result.relayId, result.reason].filter(Boolean).join(": ")
@@ -874,7 +899,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         return
       } catch (err) {
         const retryable = !(err instanceof RelayError) || err.retryable
-        const delay = RELAY_INBOUND_DELAYS_MS[attempt]
+        const delay = this.inboundDelaysMs[attempt]
         if (!retryable || delay === undefined || this.stopping) {
           this.logError(`[RELAY] inbound failed [${context.sessionId}]: ${err instanceof Error ? err.message : String(err)}`)
           await this.notDelivered(context, event, "⚠ The relay did not take this message, so it was not delivered. Resend it once the relay is back.")
@@ -889,7 +914,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     let lastError = ""
     while (!this.stopping) {
       try {
-        const batch = await this.relay!.outbox("matrix", RELAY_OUTBOX_WAIT_MS, { reactions: true })
+        const batch = await this.relay!.outbox("matrix", RELAY_OUTBOX_WAIT_MS, { reactions: true, stream: this.runId, syncedMs: this.syncedMs() })
         if (lastError) {
           this.log("[RELAY] outbox reachable again")
           lastError = ""

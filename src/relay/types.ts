@@ -60,8 +60,8 @@ export interface InboundRequest {
   originalEventId?: string
   /**
    * The last typing transition the connector had handed out for this room
-   * and sender when it forwarded this message. The relay measures this
-   * input's typing only when it has taken every transition up to it.
+   * and sender when it forwarded this message. While the relay lacks one up
+   * to it, what it has measured of this input's typing counts as incomplete.
    */
   typingWatermark?: TypingWatermark
 }

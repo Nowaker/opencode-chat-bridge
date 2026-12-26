@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
 import { TypingAwareClient, TypingForwarder, TypingTransitions, typingSets } from "../../connectors/matrix-typing"
+import { RelayError } from "../../src/relay/client"
 import type { TypingRequest } from "../../src/relay/types"
 
 const ROOM = "!room:example.org"
@@ -37,13 +38,19 @@ function eventId(event: unknown): string {
   return typeof event === "object" && event !== null && "event_id" in event && typeof event.event_id === "string" ? event.event_id : "?"
 }
 
-/** The SDK's protected sync hook, run on a fixture as the sync loop would. */
+/** The SDK's protected sync hooks, run on a fixture as the sync loop would. */
 class SyncProbe extends TypingAwareClient {
-  constructor() {
+  constructor(private readonly tookUntilMs = 0) {
     super("https://matrix.example.org", "token")
   }
 
-  runSync(raw: unknown): Promise<unknown> {
+  override async doRequest(): Promise<unknown> {
+    if (this.tookUntilMs) setSystemTime(this.tookUntilMs)
+    return {}
+  }
+
+  async runSync(raw: unknown): Promise<unknown> {
+    await this.doSync("s1")
     return this.processSync(raw)
   }
 }
@@ -67,36 +74,34 @@ describe("typingSets", () => {
 describe("TypingTransitions", () => {
   const watched = (roomId: string, sender: string) => roomId === ROOM && sender === OWNER
 
-  test("the first set is a baseline whose typists start partial; then starts and stops of watched senders only", () => {
+  test("starts and stops of watched senders only; a start that may have come earlier is partial", () => {
     const transitions = new TypingTransitions(watched)
-    expect(transitions.apply(ROOM, [OWNER, STRANGER])).toEqual([{ roomId: ROOM, sender: OWNER, state: "start", partial: true }])
-    expect(transitions.apply(ROOM, [])).toEqual([{ roomId: ROOM, sender: OWNER, state: "stop" }])
-    expect(transitions.apply(ROOM, [BOT, STRANGER])).toEqual([])
-    expect(transitions.apply(ROOM, [OWNER, BOT])).toEqual([{ roomId: ROOM, sender: OWNER, state: "start" }])
-    expect(transitions.apply(ROOM, [OWNER])).toEqual([])
-    expect(transitions.apply(OTHER_ROOM, [OWNER])).toEqual([])
-    expect(transitions.apply(OTHER_ROOM, [])).toEqual([])
-  })
-
-  test("after reset the next set is a baseline again", () => {
-    const transitions = new TypingTransitions(watched)
-    expect(transitions.apply(ROOM, [])).toEqual([])
-    transitions.reset()
-    expect(transitions.apply(ROOM, [OWNER])).toEqual([{ roomId: ROOM, sender: OWNER, state: "start", partial: true }])
+    expect(transitions.apply(ROOM, [OWNER, STRANGER], true)).toEqual([{ roomId: ROOM, sender: OWNER, state: "start", partial: true }])
+    expect(transitions.apply(ROOM, [], false)).toEqual([{ roomId: ROOM, sender: OWNER, state: "stop" }])
+    expect(transitions.apply(ROOM, [BOT, STRANGER], false)).toEqual([])
+    expect(transitions.apply(ROOM, [OWNER, BOT], false)).toEqual([{ roomId: ROOM, sender: OWNER, state: "start" }])
+    expect(transitions.apply(ROOM, [OWNER], false)).toEqual([])
+    expect(transitions.apply(OTHER_ROOM, [OWNER], false)).toEqual([])
+    expect(transitions.apply(OTHER_ROOM, [], false)).toEqual([])
   })
 })
 
 describe("TypingAwareClient", () => {
-  test("reports typing from the raw sync before the SDK processes the same response", async () => {
-    const client = new SyncProbe()
+  afterEach(() => { setSystemTime() })
+
+  test("reports typing before the SDK processes the same response, and afterwards when that sync was asked for", async () => {
+    setSystemTime(1_000)
+    const client = new SyncProbe(9_000)
     const order: string[] = []
-    client.typingObserver = {
-      typing: (roomId, userIds) => order.push(`typing ${roomId} ${userIds.join(",")}`),
+    client.syncObserver = {
+      typing: (sets) => order.push(`typing ${JSON.stringify([...sets])}`),
+      synced: (askedMs) => order.push(`synced ${askedMs}`),
       failed: (error) => order.push(`failed ${String(error)}`),
     }
     client.on("room.event", (_roomId: string, event: unknown) => order.push(`event ${eventId(event)}`))
     await client.runSync(sync({ [ROOM]: { typing: [OWNER], timeline: [TOPIC_EVENT] } }))
-    expect(order).toEqual([`typing ${ROOM} ${OWNER}`, "event $t"])
+    await client.runSync({ next_batch: "s3" })
+    expect(order).toEqual([`typing [["${ROOM}",["${OWNER}"]]]`, "event $t", "synced 1000", "typing []", "synced 9000"])
   })
 
   test("a throwing observer is reported as failed, and the sync is still processed", async () => {
@@ -104,7 +109,7 @@ describe("TypingAwareClient", () => {
     const failures: unknown[] = []
     const events: string[] = []
     const boom = new Error("boom")
-    client.typingObserver = { typing: () => { throw boom }, failed: (error) => failures.push(error) }
+    client.syncObserver = { typing: () => { throw boom }, synced: () => {}, failed: (error) => failures.push(error) }
     client.on("room.event", (_roomId: string, event: unknown) => events.push(eventId(event)))
     await client.runSync(sync({ [ROOM]: { typing: [OWNER], timeline: [TOPIC_EVENT] } }))
     expect(failures).toEqual([boom])
@@ -120,15 +125,18 @@ describe("TypingAwareClient", () => {
   })
 })
 
-/** A relay socket whose typing POSTs the test settles one by one. */
+/** A relay socket whose typing POSTs, and the pauses after failed ones, the test settles one by one. */
 class SlowRelay {
   readonly calls: TypingRequest[] = []
   private readonly settles: Array<{ resolve: () => void; reject: (error: Error) => void }> = []
+  private readonly pauses: Array<() => void> = []
 
   send = (request: TypingRequest): Promise<void> => {
     this.calls.push(request)
     return new Promise<void>((resolve, reject) => { this.settles.push({ resolve, reject }) })
   }
+
+  pause = (): Promise<void> => new Promise<void>((resolve) => { this.pauses.push(resolve) })
 
   /** Settles the oldest unsettled POST, then lets the forwarder hand out the next one. */
   async settle(error?: Error): Promise<void> {
@@ -139,6 +147,18 @@ class SlowRelay {
     else next.resolve()
     await drain()
   }
+
+  async settleAll(posts: number): Promise<void> {
+    for (let sent = 0; sent < posts; sent++) await this.settle()
+  }
+
+  /** Ends the pause after a failed POST. */
+  async resume(): Promise<void> {
+    const next = this.pauses.shift()
+    if (!next) throw new Error("no pause")
+    next()
+    await drain()
+  }
 }
 
 /** Lets the forwarder's promise chain run up to its next POST; no timer involved. */
@@ -146,29 +166,32 @@ async function drain(): Promise<void> {
   for (let tick = 0; tick < 8; tick++) await Promise.resolve()
 }
 
-function forwarder(relay: SlowRelay, failures: unknown[] = [], clock = { ms: 1_000 }) {
+/** Watches the owner in ROOM, and in whatever `rooms` allows later, as the relay's registry does. */
+function forwarder(relay: SlowRelay, { failures = [], clock = { ms: 1_000 }, rooms = new Set() }: { failures?: unknown[]; clock?: { ms: number }; rooms?: Set<string> } = {}) {
   return new TypingForwarder({
     stream: "run-a", botUserId: BOT, rooms: [ROOM], users: [OWNER],
-    allowed: (roomId, sender) => roomId === ROOM && sender === OWNER,
-    send: relay.send, failed: (error) => failures.push(error), now: () => clock.ms,
+    allowed: (roomId, sender) => (roomId === ROOM || rooms.has(roomId)) && sender === OWNER,
+    send: relay.send, failed: (error) => failures.push(error), pause: relay.pause, now: () => clock.ms,
   })
 }
 
+/** The typist sets of one sync. */
+const typists = (sets: Record<string, string[]>) => new Map(Object.entries(sets))
 const brief = (request: TypingRequest) => [request.state, request.seq, request.observedAt]
+const refused = new Error("relay down")
 
 describe("TypingForwarder", () => {
   test("numbers each transition per room and sender, reset first, and never counts the bot or another room", async () => {
     const relay = new SlowRelay()
     const clock = { ms: 1_000 }
-    const typing = forwarder(relay, [], clock)
+    const typing = forwarder(relay, { clock })
     typing.start()
     clock.ms = 2_000
-    typing.observe(ROOM, [])
-    typing.observe(OTHER_ROOM, [OWNER])
-    typing.observe(ROOM, [OWNER, BOT, STRANGER])
+    typing.sync(typists({}))
+    typing.sync(typists({ [OTHER_ROOM]: [OWNER], [ROOM]: [OWNER, BOT, STRANGER] }))
     clock.ms = 3_000
-    typing.observe(ROOM, [BOT])
-    for (let sent = 0; sent < 3; sent++) await relay.settle()
+    typing.sync(typists({ [ROOM]: [BOT] }))
+    await relay.settleAll(3)
     expect(relay.calls).toEqual([
       { route: "matrix", roomId: ROOM, sender: OWNER, state: "reset", observedAt: 1_000, stream: "run-a", seq: 0 },
       { route: "matrix", roomId: ROOM, sender: OWNER, state: "start", observedAt: 2_000, stream: "run-a", seq: 1 },
@@ -176,131 +199,170 @@ describe("TypingForwarder", () => {
     ])
   })
 
-  test("an owner already typing when observation begins gets a partial start", async () => {
+  test("an owner already typing in the first sync gets a partial start; one who begins later does not", async () => {
     const relay = new SlowRelay()
     const typing = forwarder(relay)
     typing.start()
-    typing.observe(ROOM, [OWNER])
-    await relay.settle()
-    await relay.settle()
-    expect(relay.calls.at(-1)).toEqual({ route: "matrix", roomId: ROOM, sender: OWNER, state: "start", partial: true, observedAt: 1_000, stream: "run-a", seq: 1 })
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    typing.sync(typists({ [ROOM]: [] }))
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    await relay.settleAll(4)
+    expect(relay.calls[1]).toEqual({ route: "matrix", roomId: ROOM, sender: OWNER, state: "start", partial: true, observedAt: 1_000, stream: "run-a", seq: 1 })
+    expect(relay.calls.map((request) => [request.state, request.partial])).toEqual([["reset", undefined], ["start", true], ["stop", undefined], ["start", undefined]])
   })
 
   test("a slow POST holds back the next one: transitions reach the relay one at a time, in order", async () => {
     const relay = new SlowRelay()
     const typing = forwarder(relay)
     typing.start()
-    typing.observe(ROOM, [])
-    typing.observe(ROOM, [OWNER])
-    typing.observe(ROOM, [])
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    typing.sync(typists({ [ROOM]: [] }))
     await drain()
     expect(relay.calls.map(brief)).toEqual([["reset", 0, 1_000]])
     await relay.settle()
     expect(relay.calls.map((request) => request.seq)).toEqual([0, 1])
-    await relay.settle()
-    await relay.settle()
+    await relay.settleAll(2)
     expect(relay.calls.map((request) => request.state)).toEqual(["reset", "start", "stop"])
   })
 
-  test("a failed POST is reported, and the next transition still goes out with the following seq", async () => {
+  test("a failed POST is sent again until the relay takes it, and the ones after it wait", async () => {
     const relay = new SlowRelay()
     const failures: unknown[] = []
-    const typing = forwarder(relay, failures)
+    const typing = forwarder(relay, { failures })
     typing.start()
-    typing.observe(ROOM, [])
-    typing.observe(ROOM, [OWNER])
-    typing.observe(ROOM, [])
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    typing.sync(typists({ [ROOM]: [] }))
     await relay.settle()
-    const refused = new Error("relay down")
     await relay.settle(refused)
-    await relay.settle()
-    expect(failures).toEqual([refused])
-    expect(relay.calls.map((request) => [request.state, request.seq])).toEqual([["reset", 0], ["start", 1], ["stop", 2]])
+    expect(relay.calls.map((request) => request.seq)).toEqual([0, 1])
+    await relay.resume()
+    await relay.settle(new RelayError("relay /v1/typing: HTTP 503", 503))
+    await relay.resume()
+    await relay.settleAll(2)
+    expect(failures).toHaveLength(2)
+    expect(relay.calls.map((request) => [request.state, request.seq])).toEqual([["reset", 0], ["start", 1], ["start", 1], ["start", 1], ["stop", 2]])
   })
 
-  test("a message waits for the transitions before it, and its watermark names the last one handed out", async () => {
+  test("a report the relay will never take, or that is ten minutes old, is given up", async () => {
+    const relay = new SlowRelay()
+    const clock = { ms: 1_000 }
+    const typing = forwarder(relay, { clock })
+    typing.start()
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    clock.ms = 61_000
+    typing.sync(typists({ [ROOM]: [] }))
+    await relay.settle(new RelayError("relay /v1/typing: HTTP 400", 400))
+    clock.ms = 600_999
+    await relay.settle(refused)
+    clock.ms = 601_000
+    await relay.resume()
+    await relay.settle(refused)
+    await relay.settle(refused)
+    await relay.resume()
+    await relay.settle()
+    expect(relay.calls.map((request) => request.seq)).toEqual([0, 1, 1, 2, 2])
+  })
+
+  test("the oldest report the relay has not taken is known until it is taken or given up", async () => {
+    const relay = new SlowRelay()
+    const clock = { ms: 1_000 }
+    const typing = forwarder(relay, { clock })
+    expect(typing.oldestMs()).toBeUndefined()
+    typing.start()
+    clock.ms = 2_000
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    expect(typing.oldestMs()).toBe(1_000)
+    await relay.settle()
+    await relay.settle(refused)
+    expect(typing.oldestMs()).toBe(2_000)
+    await relay.resume()
+    await relay.settle()
+    expect(typing.oldestMs()).toBeUndefined()
+  })
+})
+
+describe("TypingForwarder, a message", () => {
+  test("waits for the transitions before it, not for later ones, and names the last one before it", async () => {
     const relay = new SlowRelay()
     const typing = forwarder(relay)
     typing.start()
-    typing.observe(ROOM, [])
-    typing.observe(ROOM, [OWNER])
-    typing.observe(ROOM, [])
-    let watermark: unknown = "pending"
-    const fenced = typing.fence(ROOM, OWNER, 60_000).then((value) => { watermark = value })
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    typing.sync(typists({ [ROOM]: [] }))
+    const fence = typing.fence(ROOM, OWNER)
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    let passed = false
+    const waiting = fence.passed(60_000).then(() => { passed = true })
+    await relay.settleAll(2)
+    expect(passed).toBe(false)
     await relay.settle()
-    await relay.settle()
-    expect(watermark).toBe("pending")
-    await relay.settle()
-    await fenced
-    expect(watermark).toEqual({ stream: "run-a", seq: 2 })
+    await waiting
+    expect(fence.watermark).toEqual({ stream: "run-a", seq: 2 })
   })
 
-  test("a stop still in flight holds a message back only up to the bound; the watermark still names the stop", async () => {
+  test("waits only up to the bound for a stop still in flight, each time it is tried, and still names the stop", async () => {
     const relay = new SlowRelay()
     const typing = forwarder(relay)
     typing.start()
-    typing.observe(ROOM, [])
-    typing.observe(ROOM, [OWNER])
-    await relay.settle()
-    await relay.settle()
-    typing.observe(ROOM, [])
-    // The stop's POST never settles: the message goes on after the bound, naming seq 2, which the relay has not taken.
-    expect(await typing.fence(ROOM, OWNER, 20)).toEqual({ stream: "run-a", seq: 2 })
+    typing.sync(typists({ [ROOM]: [OWNER] }))
+    await relay.settleAll(2)
+    typing.sync(typists({ [ROOM]: [] }))
+    const fence = typing.fence(ROOM, OWNER)
+    await fence.passed(5)
+    await relay.settle(refused)
+    await fence.passed(5)
+    expect(fence.watermark).toEqual({ stream: "run-a", seq: 2 })
     expect(relay.calls.map((request) => request.state)).toEqual(["reset", "start", "stop"])
+    const passed = fence.passed(60_000)
+    await relay.resume()
+    await relay.settle()
+    await passed
   })
 
-  test("a sender never observed gets no watermark", async () => {
-    const typing = forwarder(new SlowRelay())
-    expect(await typing.fence(ROOM, STRANGER, 0)).toBeUndefined()
+  test("a sender never observed gets no watermark", () => {
+    expect(forwarder(new SlowRelay()).fence(ROOM, STRANGER).watermark).toBeUndefined()
   })
 })
 
 describe("TypingForwarder, rooms allowed after start", () => {
-  /** A forwarder over ROOM plus whatever `rooms` allows later, as the relay's registry does. */
-  function registryForwarder(relay: SlowRelay, rooms: Set<string>, clock = { ms: 1_000 }) {
-    return new TypingForwarder({
-      stream: "run-a", botUserId: BOT, rooms: [ROOM], users: [OWNER],
-      allowed: (roomId, sender) => (roomId === ROOM || rooms.has(roomId)) && sender === OWNER,
-      send: relay.send, failed: () => {}, now: () => clock.ms,
-    })
-  }
-
-  async function settle(relay: SlowRelay, posts: number): Promise<void> {
-    for (let sent = 0; sent < posts; sent++) await relay.settle()
-  }
-
   test("a room allowed later gets its own reset once, then numbers from it", async () => {
     const relay = new SlowRelay()
     const rooms = new Set<string>()
     const clock = { ms: 1_000 }
-    const typing = registryForwarder(relay, rooms, clock)
+    const typing = forwarder(relay, { rooms, clock })
     typing.start()
+    typing.sync(typists({}))
     clock.ms = 2_000
     typing.watch(OTHER_ROOM)
     rooms.add(OTHER_ROOM)
     typing.watch(OTHER_ROOM)
     typing.watch(OTHER_ROOM)
     clock.ms = 3_000
-    typing.observe(OTHER_ROOM, [])
-    typing.observe(OTHER_ROOM, [OWNER])
-    await settle(relay, 3)
-    expect(relay.calls.filter((call) => call.roomId === OTHER_ROOM).map(brief)).toEqual([["reset", 0, 2_000], ["start", 1, 3_000]])
-    expect(await typing.fence(OTHER_ROOM, OWNER, 0)).toEqual({ stream: "run-a", seq: 1 })
+    typing.sync(typists({ [OTHER_ROOM]: [OWNER] }))
+    await relay.settleAll(3)
+    expect(relay.calls.filter((call) => call.roomId === OTHER_ROOM)).toEqual([
+      { route: "matrix", roomId: OTHER_ROOM, sender: OWNER, state: "reset", observedAt: 2_000, stream: "run-a", seq: 0 },
+      { route: "matrix", roomId: OTHER_ROOM, sender: OWNER, state: "start", observedAt: 3_000, stream: "run-a", seq: 1 },
+    ])
+    expect(typing.fence(OTHER_ROOM, OWNER).watermark).toEqual({ stream: "run-a", seq: 1 })
   })
 
-  test("typing in a newly allowed room before it is watched still starts with a reset, and the owner already typing is partial", async () => {
-    const relay = new SlowRelay()
-    const rooms = new Set<string>()
-    const typing = registryForwarder(relay, rooms)
-    typing.start()
-    typing.observe(OTHER_ROOM, [OWNER])
-    rooms.add(OTHER_ROOM)
-    typing.observe(OTHER_ROOM, [OWNER])
-    typing.watch(OTHER_ROOM)
-    await settle(relay, 3)
-    expect(relay.calls.filter((call) => call.roomId === OTHER_ROOM)).toEqual([
+  test("an owner already typing there when it is allowed gets a partial start, also when no sync names the room again", async () => {
+    const allowed = async (allow: (typing: TypingForwarder) => void) => {
+      const relay = new SlowRelay()
+      const rooms = new Set<string>()
+      const typing = forwarder(relay, { rooms })
+      typing.start()
+      typing.sync(typists({ [OTHER_ROOM]: [OWNER] }))
+      rooms.add(OTHER_ROOM)
+      allow(typing)
+      await relay.settleAll(3)
+      return relay.calls.filter((call) => call.roomId === OTHER_ROOM)
+    }
+    const partial = [
       { route: "matrix", roomId: OTHER_ROOM, sender: OWNER, state: "reset", observedAt: 1_000, stream: "run-a", seq: 0 },
       { route: "matrix", roomId: OTHER_ROOM, sender: OWNER, state: "start", partial: true, observedAt: 1_000, stream: "run-a", seq: 1 },
-    ])
+    ]
+    expect(await allowed((typing) => typing.watch(OTHER_ROOM))).toEqual(partial as TypingRequest[])
+    expect(await allowed((typing) => typing.sync(typists({ [OTHER_ROOM]: [OWNER] })))).toEqual(partial as TypingRequest[])
   })
 })

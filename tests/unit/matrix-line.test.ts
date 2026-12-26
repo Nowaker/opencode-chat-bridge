@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
 import { MatrixConnector } from "../../connectors/matrix"
 import { RoomSync, type MatrixRoomsPort } from "../../connectors/matrix-rooms"
-import { RelayError } from "../../src/relay/client"
-import type { InboundRequest, RoomsResponse } from "../../src/relay/types"
+import type { SyncObserver } from "../../connectors/matrix-typing"
+import { RelayClient, RelayError } from "../../src/relay/client"
+import type { InboundRequest, OutboxResponse, RoomsResponse } from "../../src/relay/types"
 
 const BOT = "@bot:example.org"
 const OWNER = "@owner:example.org"
@@ -24,15 +25,26 @@ function setup() {
   const relay = {
     down: false,
     refusal: undefined as RelayError | undefined,
+    /** What the relay is doing before it takes a message or a typing report. */
+    busy: Promise.resolve(),
+    polled: (_says: unknown) => {},
+    endPoll: () => {},
     async rooms(): Promise<RoomsResponse> {
       if (relay.down) throw new RelayError("relay /v1/rooms: refused")
       return structuredClone(REGISTRY)
     },
     async inbound(request: InboundRequest) {
+      await relay.busy
       if (relay.refusal) throw relay.refusal
       taken.push(request)
       return { state: "accepted", relayId: `rly_${taken.length}` }
     },
+    typing: () => relay.busy,
+    /** Lasts until the test ends it. */
+    outbox: (_route: string, _waitMs: number, says: unknown) => new Promise<OutboxResponse>((resolve) => {
+      relay.endPoll = () => resolve({ items: [], typingRooms: [] })
+      relay.polled(says)
+    }),
   }
   const crypto = { decrypted: null as Record<string, unknown> | null, async decryptRoomEvent() {
     if (!crypto.decrypted) throw new Error("no key")
@@ -40,6 +52,7 @@ function setup() {
   } }
   const matrix = {
     crypto,
+    syncObserver: null as SyncObserver | null,
     getUserId: async () => BOT,
     getJoinedRoomMembers: async () => [BOT, OWNER],
     sendMessage: async (roomId: string, content: Record<string, unknown>) => {
@@ -59,7 +72,7 @@ function setup() {
   const connector = new MatrixConnector()
   Object.assign(connector, { matrix, relay, roomSync, allowedUsers: new Set([OWNER]), allowedChannels: new Set(["!main:example.org"]), decryptAgainMs: 0, threadIsolation: true })
   const call = (method: string, ...args: unknown[]): Promise<void> => Reflect.get(connector, method).call(connector, ...args)
-  return { said, taken, relay, crypto, roomSync, call }
+  return { said, taken, relay, crypto, matrix, roomSync, connector, call }
 }
 
 let events = 0
@@ -171,5 +184,75 @@ describe("a message in a line that cannot be decrypted", () => {
     expect(said).toMatchObject([{ roomId: LINE, msgtype: "m.text", "m.relates_to": { "m.in_reply_to": { event_id: event.event_id } } }])
     expect(said[0]?.body).toContain("could not decrypt this message")
     expect(taken).toEqual([])
+  })
+})
+
+describe("what the relay hears of typing and syncs", () => {
+  afterEach(() => { setSystemTime() })
+
+  test("each poll names the connector's run and up to when the relay has everything", async () => {
+    const { relay, matrix, roomSync, connector, call } = setup()
+    await roomSync.sync()
+    call("observeTyping", matrix, relay, BOT)
+    /** Ends the running poll; what the next one says. */
+    const poll = () => new Promise<unknown>((resolve) => {
+      relay.polled = resolve
+      relay.endPoll()
+    })
+    const first = poll()
+    void call("runRelayOutbox")
+    const says = { reactions: true, stream: expect.any(String) }
+    expect(await first).toEqual(says)
+    matrix.syncObserver?.synced(5_000)
+    expect(await poll()).toEqual({ ...says, syncedMs: 5_000 })
+
+    let free = () => {}
+    relay.busy = new Promise((resolve) => { free = resolve })
+    const message = { ...text("hello"), origin_server_ts: 4_000 }
+    const handled = call("track", message, call("handleRoomMessage", LINE, message))
+    expect(await poll()).toEqual({ ...says, syncedMs: 4_000 })
+    free()
+    await handled
+    expect(await poll()).toEqual({ ...says, syncedMs: 5_000 })
+
+    relay.busy = new Promise((resolve) => { free = resolve })
+    setSystemTime(6_000)
+    matrix.syncObserver?.typing(new Map([[LINE, [OWNER]]]))
+    matrix.syncObserver?.synced(8_000)
+    expect(await poll()).toEqual({ ...says, syncedMs: 6_000 })
+    free()
+    await Reflect.get(connector, "typingForwarder").fence(LINE, OWNER).passed(1_000)
+    expect(await poll()).toEqual({ ...says, syncedMs: 8_000 })
+  })
+
+  test("a message waits for the typing before it each time it is tried, and names the last of it", async () => {
+    const { taken, relay, roomSync, connector, call } = setup()
+    await roomSync.sync()
+    const steps: string[] = []
+    const watermark = { stream: "run-a", seq: 4 }
+    const typingForwarder = { fence: () => ({ watermark, passed: async () => { steps.push("typing") } }) }
+    Object.assign(connector, { typingForwarder, inboundDelaysMs: [0, 0] })
+    const failures = [new RelayError("relay /v1/inbound: refused"), new RelayError("relay /v1/inbound: HTTP 503", 503)]
+    const take = relay.inbound
+    relay.inbound = async (request) => {
+      steps.push("message")
+      const failure = failures.shift()
+      if (failure) throw failure
+      return await take(request)
+    }
+    await call("handleRoomMessage", LINE, text("hello"))
+    expect(steps).toEqual(["typing", "message", "typing", "message", "typing", "message"])
+    expect(taken).toMatchObject([{ text: "hello", typingWatermark: watermark }])
+  })
+
+  test("the poll puts it into the relay's query", async () => {
+    const urls: string[] = []
+    const client = new RelayClient("/relay.sock", Object.assign(async (url: unknown) => {
+      urls.push(String(url))
+      return Response.json({ items: [], typingRooms: [] })
+    }, { preconnect: () => {} }))
+    await client.outbox("matrix", 8_000, { reactions: true, stream: "run-a", syncedMs: 5_000 })
+    await client.outbox("slack", 8_000)
+    expect(urls).toEqual(["http://relay/v1/outbox?route=matrix&waitMs=8000&reactions=1&stream=run-a&syncedMs=5000", "http://relay/v1/outbox?route=slack&waitMs=8000"])
   })
 })

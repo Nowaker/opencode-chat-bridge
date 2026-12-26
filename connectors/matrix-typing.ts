@@ -11,7 +11,11 @@
  * "Send typing notifications" setting is on.
  */
 import { MatrixClient } from "matrix-bot-sdk"
+import { RelayError } from "../src/relay/client"
 import type { TypingRequest, TypingWatermark } from "../src/relay/types"
+
+/** A report the relay has not taken by then is given up. */
+const REPORT_LIFETIME_MS = 10 * 60_000
 
 export type TypingState = "start" | "stop"
 
@@ -19,7 +23,7 @@ export interface TypingTransition {
   roomId: string
   sender: string
   state: TypingState
-  /** A start already under way when observation began: its real start is unknown. */
+  /** They may have begun before observation did: the real start is unknown. */
   partial?: true
 }
 
@@ -59,36 +63,23 @@ export function typingSets(raw: unknown): Map<string, string[]> {
   return sets
 }
 
-/**
- * Turns typist sets into start/stop transitions for the senders `watched`
- * accepts. The first set seen for a room after `reset` is a baseline: someone
- * already typing then was not seen starting, so they get a `partial` start,
- * which the relay never counts as a complete measurement.
- */
+/** Turns typist sets into start/stop transitions for the senders `watched` accepts. */
 export class TypingTransitions {
   private readonly typing = new Map<string, Set<string>>()
 
   constructor(private readonly watched: (roomId: string, sender: string) => boolean) {}
 
-  apply(roomId: string, userIds: readonly string[]): TypingTransition[] {
+  /** `underway`: whoever is new in this set may have been typing before anyone watched. */
+  apply(roomId: string, userIds: readonly string[], underway: boolean): TypingTransition[] {
     const now = new Set(userIds.filter((sender) => this.watched(roomId, sender)))
-    const before = this.typing.get(roomId)
+    const before = this.typing.get(roomId) ?? new Set<string>()
     this.typing.set(roomId, now)
-    if (before === undefined) return [...now].map((sender) => ({ roomId, sender, state: "start", partial: true }))
     const transitions: TypingTransition[] = []
-    for (const sender of now) if (!before.has(sender)) transitions.push({ roomId, sender, state: "start" })
+    for (const sender of now) {
+      if (!before.has(sender)) transitions.push({ roomId, sender, state: "start", ...(underway ? { partial: true } : {}) })
+    }
     for (const sender of before) if (!now.has(sender)) transitions.push({ roomId, sender, state: "stop" })
     return transitions
-  }
-
-  /** Forget every room: what follows is a new baseline. */
-  reset(): void {
-    this.typing.clear()
-  }
-
-  /** Forget one room: its next set is a new baseline. */
-  forget(roomId: string): void {
-    this.typing.delete(roomId)
   }
 }
 
@@ -103,29 +94,44 @@ export interface TypingForwarding {
   allowed(roomId: string, sender: string): boolean
   /** Delivers one transition; it is not called again until this settles. */
   send(request: TypingRequest): Promise<void>
-  /** A send failed. The next transition still goes out; the relay sees the skipped `seq` as a break. */
+  /** A send failed. */
   failed(error: unknown): void
+  /** The wait before a failed send is tried again. */
+  pause(): Promise<void>
   now(): number
+}
+
+/** A message on its way to the relay, and the transitions handed out before it. */
+export interface TypingFence {
+  /** The last transition of its room and sender before it. */
+  watermark?: TypingWatermark
+  /** Waits until the relay has them or they were given up, at most `timeoutMs`. */
+  passed(timeoutMs: number): Promise<void>
 }
 
 /**
  * Forwards received typing to the relay, in order. Each transition is
  * numbered per room and sender within this run (`reset` is 0, then 1, 2, ...)
- * and sent only after the previous one settled, so the relay sees them as
- * they happened and can tell one lost or late from the gap in `seq`.
+ * and sent only after the previous one settled. One that fails is sent again
+ * until the relay takes it, so a relay that restarts misses nothing. After
+ * `REPORT_LIFETIME_MS`, or when the relay refuses it for good, it is given up,
+ * and the relay sees the gap in `seq`.
  *
- * A message is forwarded with the watermark `fence` returns: the last
- * transition handed out for its room and sender. `fence` waits, at most
- * `timeoutMs`, for the transitions handed out so far to be sent, so in the
- * usual case the relay has them all; when a send is slow or lost the message
- * goes on anyway and the relay, missing a transition the watermark names,
- * leaves that input unmeasured. Typing never holds a message back for longer.
+ * A message waits at its `fence` for the transitions before it, each time it
+ * is tried, so in the usual case the relay has them all. When a send is slow
+ * the message goes on anyway, and the relay, missing a transition the
+ * watermark names, knows that its typing is not complete yet.
  */
 export class TypingForwarder {
   private readonly transitions: TypingTransitions
   private readonly seqs = new Map<string, number>()
   /** Rooms whose observation began: each got a `reset` for every user. */
   private readonly observed = new Set<string>()
+  /** Each room's last typist set, allowed or not: a room may be allowed only after the sync that named it. */
+  private readonly lastSets = new Map<string, readonly string[]>()
+  private firstSync = true
+  /** Handed out and not settled, oldest first. */
+  private readonly pending: TypingRequest[] = []
   private tail: Promise<void> = Promise.resolve()
 
   constructor(private readonly options: TypingForwarding) {
@@ -149,31 +155,51 @@ export class TypingForwarder {
     const senders = this.options.users.filter((sender) => this.options.allowed(roomId, sender))
     if (senders.length === 0) return
     this.observed.add(roomId)
-    this.transitions.forget(roomId)
     const observedAt = this.options.now()
     for (const sender of senders) this.enqueue({ roomId, sender, state: "reset" }, observedAt)
+    this.report(roomId, this.lastSets.get(roomId) ?? [], true, observedAt)
   }
 
-  /** One room's current typist set, from the sync about to be processed. */
-  observe(roomId: string, userIds: readonly string[]): void {
-    // A room allowed since start whose typing arrives before the room sync names it.
-    this.watch(roomId)
-    const at = this.options.now()
-    for (const transition of this.transitions.apply(roomId, userIds)) this.enqueue(transition, at)
-  }
-
-  /** The watermark for a message from `sender` in `roomId`, once the transitions before it were sent or `timeoutMs` passed. */
-  async fence(roomId: string, sender: string, timeoutMs: number): Promise<TypingWatermark | undefined> {
-    const seq = this.seqs.get(key(roomId, sender))
-    const pending = this.tail
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs) })
-    try {
-      await Promise.race([pending, timeout])
-    } finally {
-      clearTimeout(timer)
+  /**
+   * Every typist set of the sync about to be processed. A set is sent only
+   * when it changes, so someone who is typing in the first one of this run may
+   * have begun before it; from then on a start is seen as it happens.
+   */
+  sync(sets: ReadonlyMap<string, readonly string[]>): void {
+    const observedAt = this.options.now()
+    for (const [roomId, userIds] of sets) {
+      // A room allowed since start whose typing arrives before the room sync names it.
+      this.watch(roomId)
+      this.lastSets.set(roomId, userIds)
+      this.report(roomId, userIds, this.firstSync, observedAt)
     }
-    return seq === undefined ? undefined : { stream: this.options.stream, seq }
+    this.firstSync = false
+  }
+
+  /** When the oldest transition the relay has not taken yet was observed. */
+  oldestMs(): number | undefined {
+    return this.pending[0]?.observedAt
+  }
+
+  fence(roomId: string, sender: string): TypingFence {
+    const seq = this.seqs.get(key(roomId, sender))
+    const before = this.tail
+    return {
+      ...(seq === undefined ? {} : { watermark: { stream: this.options.stream, seq } }),
+      passed: async (timeoutMs) => {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs) })
+        try {
+          await Promise.race([before, timeout])
+        } finally {
+          clearTimeout(timer)
+        }
+      },
+    }
+  }
+
+  private report(roomId: string, userIds: readonly string[], underway: boolean, observedAt: number): void {
+    for (const transition of this.transitions.apply(roomId, userIds, underway)) this.enqueue(transition, observedAt)
   }
 
   private enqueue(transition: { roomId: string; sender: string; state: TypingRequest["state"]; partial?: true }, observedAt: number): void {
@@ -181,7 +207,21 @@ export class TypingForwarder {
     const seq = transition.state === "reset" ? 0 : (this.seqs.get(id) ?? 0) + 1
     this.seqs.set(id, seq)
     const request: TypingRequest = { route: "matrix", ...transition, observedAt, stream: this.options.stream, seq }
-    this.tail = this.tail.then(() => this.options.send(request)).catch((error: unknown) => this.options.failed(error))
+    this.pending.push(request)
+    this.tail = this.tail.then(() => this.deliver(request)).then(() => { this.pending.shift() })
+  }
+
+  private async deliver(request: TypingRequest): Promise<void> {
+    for (;;) {
+      try {
+        return await this.options.send(request)
+      } catch (error) {
+        this.options.failed(error)
+        if (error instanceof RelayError && !error.retryable) return
+        if (this.options.now() - request.observedAt >= REPORT_LIFETIME_MS) return
+      }
+      await this.options.pause()
+    }
   }
 }
 
@@ -189,31 +229,37 @@ function key(roomId: string, sender: string): string {
   return `${roomId}\u0000${sender}`
 }
 
-export interface TypingObserver {
-  /** One room's current typist set, from the sync about to be processed. */
-  typing(roomId: string, userIds: string[]): void
+export interface SyncObserver {
+  /** Every room's typist set in the sync about to be processed. */
+  typing(sets: Map<string, string[]>): void
   /** `typing` threw. The sync is processed anyway: typing is a side channel. */
   failed(error: unknown): void
+  /** The sync asked for at `askedMs` was processed: everything the homeserver had by then has been handed out. */
+  synced(askedMs: number): void
 }
 
-/** A MatrixClient that also reports each room's typist set from the sync it already makes. */
+/** A MatrixClient that also reports the typist sets of the sync it already makes, and how far that sync reached. */
 export class TypingAwareClient extends MatrixClient {
-  typingObserver: TypingObserver | null = null
+  syncObserver: SyncObserver | null = null
+  private askedMs = 0
+
+  protected override doSync(token: string): Promise<unknown> {
+    this.askedMs = Date.now()
+    return super.doSync(token)
+  }
 
   protected override async processSync(
     raw: unknown,
     emitFn?: (emitEventType: string, ...payload: unknown[]) => Promise<unknown>,
   ): Promise<unknown> {
-    const observer = this.typingObserver
-    if (observer) {
-      for (const [roomId, userIds] of typingSets(raw)) {
-        try {
-          observer.typing(roomId, userIds)
-        } catch (error) {
-          observer.failed(error)
-        }
-      }
+    const observer = this.syncObserver
+    try {
+      observer?.typing(typingSets(raw))
+    } catch (error) {
+      observer?.failed(error)
     }
-    return super.processSync(raw, emitFn)
+    const processed = await super.processSync(raw, emitFn)
+    observer?.synced(this.askedMs)
+    return processed
   }
 }
