@@ -64,21 +64,26 @@ function requestInput(body: Record<string, unknown>): RequestInput {
   }
 }
 
-const STATUS_BY_KIND = { invalid: 400, forbidden: 403, not_found: 404, closed: 409 } as const
+const STATUS_BY_KIND = { invalid: 400, forbidden: 403, not_found: 404, closed: 409, stopped: 409 } as const
 
 export async function handleApiRequest(broker: Broker, request: Request): Promise<Response> {
   const url = new URL(request.url)
   const route = `${request.method} ${url.pathname}`
   try {
     if (route === "GET /v1/health") return json({ ok: true, ...broker.health() })
-    if (route === "GET /v1/requests") return json({ requests: broker.status(url.searchParams.get("id") ?? undefined) })
+    if (route === "GET /v1/requests") {
+      const stop = broker.codesStopped()
+      return json({ requests: broker.status(url.searchParams.get("id") ?? undefined), ...(stop ? { stop } : {}) })
+    }
     if (route === "GET /v1/receipts") {
       // A duration rather than a time, so it is measured on the broker's clock.
       const within = Number(url.searchParams.get("withinMs") ?? "3600000")
       return json({ receipts: broker.receiptsWithin(Number.isFinite(within) && within >= 0 ? within : 3_600_000) })
     }
     if (route === "POST /v1/requests") {
-      const outcome = broker.createRequest(requestInput(await readBody(request)))
+      const input = requestInput(await readBody(request))
+      if (broker.codesSwitch) await broker.refreshCodes()
+      const outcome = broker.createRequest(input)
       return json(outcome, outcome.status === "busy" ? 409 : 200)
     }
     const action = /^POST \/v1\/requests\/(otp_[0-9a-f]{20})\/(resend|cancel|claim)$/.exec(route)
@@ -86,7 +91,10 @@ export async function handleApiRequest(broker: Broker, request: Request): Promis
       const [, id, verb] = action
       const body = await readBody(request)
       const session = text(body.session, "session")
-      if (verb === "resend") return json(broker.resend(id, session))
+      if (verb === "resend") {
+        if (broker.codesSwitch) await broker.refreshCodes()
+        return json(broker.resend(id, session))
+      }
       if (verb === "cancel") return json(broker.cancel(id, session))
       const waitMs = Math.max(0, Math.min(optional(body.waitMs, int, "waitMs") ?? 0, MAX_WAIT_MS))
       return json(await broker.claimWait(id, session, waitMs))

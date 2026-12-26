@@ -30,7 +30,7 @@ export interface WebhookEvent {
 
 export type ParsedEvent = { ok: true; event: WebhookEvent } | { ok: false; field: string }
 
-const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+export const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 
 /** A source time this far after the attempt's own time is a clock error, not an event. */
 export const CLOCK_ANOMALY_MS = 300_000

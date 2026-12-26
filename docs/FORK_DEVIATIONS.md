@@ -361,6 +361,7 @@ something to create. The path is configuration, never a literal in source.
 
 **This fork:** `ai-bridge-otp` (`src/otp/`) is a host process beside the relay.
 - It receives the SMS Forward app's signed webhook on a loopback port, `POST /v1/events`, which Caddy exposes to the tailnet only.
+- The optional login-code switch also exposes signed state and stop routes for SMS Forward. A stop closes open requests and erases held codes; an unreadable switch cannot clear a saved stop.
 - It serves its CLI over a 0600 Unix socket.
 - A session registers a login request with `ai-bridge-otp request` before it triggers the provider's challenge. `wait` or `claim` then writes the matching code to a 0600 file as `OTP_CODE=<code>`.
 - No code goes into a prompt, a log line or the CLI's output.

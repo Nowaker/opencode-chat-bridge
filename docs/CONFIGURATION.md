@@ -132,12 +132,21 @@ bun src/otp/main.ts --state-dir ~/ai-bridge-runtime/bridge/otp --listen 127.0.0.
 | `--key-file` | The shared HMAC key, a 0600 file. Default `<state-dir>/webhook-signing-key`. Read at startup: to rotate it, replace the file, provision the phone and restart. |
 | `--profiles` | Service profiles, a 0600 file. Default `<state-dir>/profiles.json`. Read on every `request`. |
 | `--socket` | The CLI's Unix socket, made 0600. Default `<state-dir>/broker.sock`. |
+| `--login-codes-switch PATH` | Optional path to the owner's Bun entry point, `vibeterm-opencode-client/bin/vt-stop-login-codes` in the Vibeterm checkout. Without it, no switch checks or control routes run. |
 
 The database is opened with an exclusive lock, so a second broker on the same state directory refuses to start.
 
+### Login codes switch
+
+With the switch configured, `POST /v1/login-codes/state` takes `{"version":1,"ts_ms":…}`. `POST /v1/login-codes/stop` also requires `stop_id` (UUID). Both use the event signature and 300-second window, but no `Idempotency-Key`. They return `{state,since,by,alreadyOut,unconfirmed}`. `alreadyOut` counts codes given out in the 30 seconds before the stop, which cannot be called back; `null` means the switch could not say. Reusing a stop ID does not stop codes again. If the command fails, the broker still stops texted codes and returns 503; other login codes may still be on.
+
+The broker runs the script with its own Bun: `--status --json` to read, `--json --id UUID --from "SMS Forward"` to stop. The switch adds the machine name to that label. `off` and `stopping` cancel open requests and erase held codes, including previously claimed codes. New deliveries are acknowledged without keeping a code. `unknown` leaves the last broker decision intact across restarts. Only `on` with a `since` later than the saved stop clears it. Cancelled requests stay cancelled. While stopped, `request`, `resend`, `wait` and `claim` exit 7; text `status` shows the stop, while `status --json` keeps its request array.
+
+If the phone's stop failed and the shared switch stayed on, texted codes stay stopped: the switch was already on before the broker stopped them. To get texts flowing again, the owner must stop login codes successfully and then turn them back on.
+
 ### The webhook
 
-`POST /v1/events` is the only route; anything else answers 404. The SMS Forward app signs the raw body:
+`POST /v1/events` receives deliveries. Without the optional switch routes, all other paths return 404. The SMS Forward app signs the raw body:
 
 - Header `X-SmsForward-Signature: t=<ts_ms>,v1=<hex>`, where `<hex>` is the lowercase HMAC-SHA256 of the body bytes keyed with the key file's text.
 - Header `Idempotency-Key: <delivery_id>`.

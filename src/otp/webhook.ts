@@ -1,34 +1,36 @@
 /**
- * The phone's webhook: `POST /v1/events` on a loopback port, reached from the
+ * The phone's signed delivery and optional switch routes on a loopback port, reached from the
  * tailnet only through Caddy (contract section 1). Verification runs in the
  * contract's order, and no response or log line carries the source, body,
  * label or a code.
  */
 
 import type { Broker } from "./broker"
-import { parseEvent } from "./event"
+import { parseEvent, UUID } from "./event"
 import { isRecord, isSafeInt } from "./guards"
 import { MAX_SIGNATURE_SKEW_MS, parseSignatureHeader, SIGNATURE_HEADER, signatureMatches } from "./signature"
 
 export const MAX_EVENT_BYTES = 16 * 1024
 
-function json(body: Record<string, string>, status: number): Response {
+function json(body: unknown, status: number): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 }
 
 export function webhookHandler(broker: Broker, key: string, now: () => number = Date.now, log: (line: string) => void = console.log) {
-  const invalid = (field: string, status = 400) => {
-    log(`[OTP] event refused: invalid ${field}`)
-    return json({ status: "invalid", error: field }, status)
-  }
-  const refused = (status: "bad_signature" | "stale_signature") => {
-    log(`[OTP] event refused: ${status}`)
-    return json({ status }, 401)
-  }
-
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url)
-    if (request.method !== "POST" || url.pathname !== "/v1/events") return json({ status: "not_found" }, 404)
+    const control = broker.codesSwitch && (url.pathname === "/v1/login-codes/state" || url.pathname === "/v1/login-codes/stop")
+    const kind = control ? "login codes command" : "event"
+    const invalid = (field: string, status = 400) => {
+      log(`[OTP] ${kind} refused: invalid ${field}`)
+      return json(control ? { error: `invalid ${field}` } : { status: "invalid", error: field }, status)
+    }
+    const refused = (status: "bad_signature" | "stale_signature") => {
+      log(`[OTP] ${kind} refused: ${status}`)
+      return json(control ? { error: status } : { status }, 401)
+    }
+
+    if (request.method !== "POST" || (!control && url.pathname !== "/v1/events")) return json(control ? { error: "not found" } : { status: "not_found" }, 404)
 
     // 1. The raw body, at most 16 KiB.
     if (Number(request.headers.get("content-length") ?? "0") > MAX_EVENT_BYTES) return invalid("body", 413)
@@ -57,6 +59,28 @@ export function webhookHandler(broker: Broker, key: string, now: () => number = 
     const arrivalMs = now()
     if (Math.abs(arrivalMs - ts) > MAX_SIGNATURE_SKEW_MS) return refused("stale_signature")
 
+    if (control) {
+      if (!isRecord(body) || body.version !== 1) return invalid("version")
+      if (ts <= 0) return invalid("ts_ms")
+      let stopId: string | undefined
+      if (url.pathname === "/v1/login-codes/stop") {
+        if (typeof body.stop_id !== "string" || !UUID.test(body.stop_id)) return invalid("stop_id")
+        stopId = body.stop_id
+      }
+      try {
+        const result = await broker.refreshCodes(stopId)
+        if (!result) return json({ error: "not found" }, 404)
+        if (stopId && result.status.state === "unknown") {
+          const reason = (result.detail ?? result.reason ?? "unknown failure").replace(/[.!?]+$/, "")
+          return json({ error: `Texted codes are stopped, but other login codes may still be on: ${reason}.` }, 503)
+        }
+        return json(result.status, 200)
+      } catch {
+        log("[OTP] login codes command could not apply state")
+        return json({ error: "Could not apply login codes state" }, 500)
+      }
+    }
+
     // 4. The fields, and `Idempotency-Key == delivery_id`.
     const parsed = parseEvent(body)
     if (!parsed.ok) return invalid(parsed.field)
@@ -64,6 +88,7 @@ export function webhookHandler(broker: Broker, key: string, now: () => number = 
 
     // 5-6. Deduplicate, decide and commit, then answer.
     try {
+      if (broker.codesSwitch && broker.hasOpenRequests()) await broker.refreshCodes()
       const outcome = broker.ingest(parsed.event, arrivalMs)
       const event = `delivery=${parsed.event.deliveryId} kind=${parsed.event.kind} test=${parsed.event.test}`
       switch (outcome.status) {

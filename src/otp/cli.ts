@@ -9,7 +9,8 @@
  * inside one script; never cat, echo or read it.
  *
  * Exit codes: 0 done or matched, 1 error, 2 expired or timed out,
- * 3 ambiguous, 4 cancelled, 5 busy (`request`), 6 pending (`claim`).
+ * 3 ambiguous, 4 cancelled, 5 busy (`request`), 6 pending (`claim`),
+ * 7 login codes stopped (`request`, `resend`, `wait`, `claim`).
  */
 
 import { existsSync } from "fs"
@@ -26,10 +27,10 @@ import {
   parseResendAnswer,
   type ApiResponse,
 } from "./api"
-import { ShapeError } from "./guards"
+import { int, isRecord, nullable, optional, record, ShapeError, text } from "./guards"
 import { ensurePrivateDir, writePrivateText } from "./private-files"
 
-export const EXIT = { ok: 0, error: 1, expired: 2, ambiguous: 3, cancelled: 4, busy: 5, pending: 6 } as const
+export const EXIT = { ok: 0, error: 1, expired: 2, ambiguous: 3, cancelled: 4, busy: 5, pending: 6, stopped: 7 } as const
 
 export interface CliIo {
   out(line: string): void
@@ -50,6 +51,7 @@ const USAGE = `usage: ai-bridge-otp <command> ...
   cancel REQUEST_ID [--session ses_...]
   status [REQUEST_ID] [--json]
   receipts [--since 1h] [--json]
+Exit 7: login codes are stopped. Text status shows when and by whom.
 Durations: 90s, 10m, 1h, 7d. Every command takes --socket PATH (default $AI_BRIDGE_OTP_SOCKET); the session defaults to $VIBETERM_SESSION_ID.`
 
 class UsageError extends Error {}
@@ -139,6 +141,7 @@ async function call(socket: string, method: "GET" | "POST", path: string, body?:
 
 function failure(response: ApiResponse, io: CliIo): number {
   io.err(`ai-bridge-otp: ${errorMessage(response)}`)
+  if (response.status === 409 && isRecord(response.body) && response.body.kind === "stopped") return EXIT.stopped
   return EXIT.error
 }
 
@@ -319,6 +322,11 @@ async function status(argv: string[], env: Env, io: CliIo): Promise<number> {
   if (flags.has("json")) {
     io.out(JSON.stringify(requests, null, 2))
     return EXIT.ok
+  }
+  const stop = optional(record(response.body, "answer").stop, record, "stop")
+  if (stop) {
+    const by = nullable(stop.by, text, "stop.by")?.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ") || "-"
+    io.out(`stopped since=${iso(int(stop.since, "stop.since"))} by=${by}`)
   }
   for (const r of requests) {
     const parts = [

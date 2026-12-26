@@ -5,7 +5,7 @@
  * Unix socket; see broker.ts for how a code reaches exactly one requester.
  *
  * Usage: bun src/otp/main.ts --state-dir DIR --listen 127.0.0.1:PORT
- *          [--socket PATH] [--key-file PATH] [--profiles PATH]
+ *          [--socket PATH] [--key-file PATH] [--profiles PATH] [--login-codes-switch PATH]
  *
  * The state directory (0700) holds `otp.sqlite`, and by default
  * `webhook-signing-key`, `profiles.json` and `broker.sock`.
@@ -16,6 +16,7 @@ import { existsSync } from "fs"
 import { join } from "path"
 import { startApiServer } from "./api"
 import { Broker, BrokerError } from "./broker"
+import { codesSwitch } from "./codes-switch"
 import { ensurePrivateDir, readPrivateText } from "./private-files"
 import { parseProfiles } from "./profiles"
 import { openStore } from "./store"
@@ -44,17 +45,19 @@ export function parseListen(value: string): { host: string; port: number } {
   return { host: match[1] ?? match[2], port }
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const stateDir = argument("--state-dir")
   const listen = argument("--listen")
   if (!stateDir || !listen) {
-    console.error("usage: bun src/otp/main.ts --state-dir DIR --listen 127.0.0.1:PORT [--socket PATH] [--key-file PATH] [--profiles PATH]")
+    console.error("usage: bun src/otp/main.ts --state-dir DIR --listen 127.0.0.1:PORT [--socket PATH] [--key-file PATH] [--profiles PATH] [--login-codes-switch PATH]")
     process.exit(2)
   }
   ensurePrivateDir(stateDir)
   const keyFile = argument("--key-file") ?? join(stateDir, "webhook-signing-key")
   const socketPath = argument("--socket") ?? join(stateDir, "broker.sock")
   const profilesFile = argument("--profiles") ?? join(stateDir, "profiles.json")
+  const switchPath = argument("--login-codes-switch")
+  if (process.argv.includes("--login-codes-switch") && (!switchPath || switchPath.startsWith("--"))) throw new Error("--login-codes-switch needs a path")
   const { host, port } = parseListen(listen)
 
   const key = readPrivateText(keyFile).trim()
@@ -71,13 +74,15 @@ function main(): void {
 
   // The database first: its exclusive lock refuses a second broker before it touches the socket.
   const db = openStore(join(stateDir, "otp.sqlite"))
-  const broker = new Broker(db, { profiles: loadProfiles })
+  const broker = new Broker(db, { profiles: loadProfiles, codesSwitch: switchPath ? codesSwitch(switchPath) : undefined })
   broker.purge()
+  await broker.checkActiveCodes()
   const webhook = startWebhookServer(webhookHandler(broker, key), host, port)
   const api = startApiServer(broker, socketPath)
   console.log(`[OTP] ai-bridge-otp ${revision()} on ${host}:${webhook.port} and ${socketPath}; state ${stateDir}; ${profileCount} profile(s)`)
 
   const timer = setInterval(() => {
+    broker.checkActiveCodes().catch(() => console.error("[OTP] login codes check failed"))
     try {
       const purged = broker.purge()
       if (purged.codes || purged.events || purged.requests) {
@@ -106,7 +111,7 @@ function main(): void {
 
 if (import.meta.main) {
   try {
-    main()
+    await main()
   } catch (error) {
     console.error("[OTP] fatal:", error instanceof Error ? error.message : error)
     process.exit(1)

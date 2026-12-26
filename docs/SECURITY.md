@@ -387,7 +387,7 @@ The WhatsApp route has no connector, so its boundary is the desktop app rather t
 
 Who can deliver a code:
 - Only a sender holding the shared HMAC key, which is the SMS Forward app.
-- The listener binds to loopback. Caddy forwards `POST /v1/events` from tailnet and local addresses only, and answers 404 to everything else.
+- The listener binds to loopback. Forward only the signed OTP POST routes from authorized tailnet or local addresses. `/v1/events` receives deliveries; `/v1/login-codes/state` and `/v1/login-codes/stop` are available only when the switch command is configured. The same raw-body HMAC and timestamp checks apply before either control route can run the command.
 - These are refused with 401, and nothing is stored:
   - a wrong MAC over the raw body bytes;
   - a signature more than 300 s from the desktop clock;

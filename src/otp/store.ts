@@ -14,6 +14,11 @@ import { Database } from "bun:sqlite"
 import { closeSync, constants, existsSync, openSync } from "fs"
 
 const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS codes_stop (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    since INTEGER NOT NULL,
+    by TEXT
+  )`,
   `CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
