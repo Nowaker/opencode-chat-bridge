@@ -135,9 +135,14 @@ export interface OutboxItem {
   /** The event a threaded post names as its in-reply-to fallback; with no thread, the message a top-level post replies to. */
   replyToEventId: string
   text: string
-  /** `attention` is an item of the attention inbox; a reply in its thread answers it. */
-  kind: "reply" | "notice" | "attention" | "reaction"
-  /** A reaction only: the bot's earlier reaction in the same place, to redact once this one is sent. */
+  /**
+   * `attention` is an item of the attention inbox; a reply in its thread
+   * answers it. `redaction` takes the bot's reaction `redacts` back and puts
+   * nothing in its place, offered only to a connector that asked for
+   * redactions; it is acknowledged with the redaction's own event id.
+   */
+  kind: "reply" | "notice" | "attention" | "reaction" | "redaction"
+  /** A reaction: the bot's earlier reaction in the same place, to redact once this one is sent. A redaction: the one it takes back. */
   redacts?: string
   /** The `replyBy` of the message this answers, when it had one. */
   replyBy?: number
@@ -197,6 +202,8 @@ export interface RoomWanted {
   kind: WantedRoomKind
   name: string
   topic: string
+  /** Invite the owners into a project or questions room, which they otherwise join from the Space. */
+  invite?: true
 }
 
 export interface RoomsResponse {

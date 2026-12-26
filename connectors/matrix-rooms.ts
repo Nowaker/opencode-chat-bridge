@@ -5,8 +5,9 @@
  * Matrix work and reports back:
  *
  * - creates each room the relay wants: the Space "Vibeterm" (owners invited),
- *   a project room inside it (encrypted at creation, `restricted` to Space
- *   members, so it shows in the Space with no invite), the direct chat
+ *   a project or questions room inside it (encrypted at creation, `restricted`
+ *   to Space members, so it shows in the Space with no invite; the owners get
+ *   one all the same when the relay asks for it), the direct chat
  *   (encrypted, `is_direct`, listed in the bot's `m.direct`), and lines
  *   (encrypted, owners invited, outside the Space). Each carries its request
  *   id in its creation content, so after a crash the room already made is
@@ -173,6 +174,7 @@ export function createOptions(want: RoomWanted, registry: RoomsResponse, botUser
         topic: want.topic,
         preset: "private_chat",
         visibility: "private",
+        ...(want.invite ? { invite: registry.owners } : {}),
         creation_content: creation,
         power_level_content_override: powerLevels,
         initial_state: [

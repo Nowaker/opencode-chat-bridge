@@ -157,6 +157,15 @@ interface RoomSession extends BaseSession {
 // Matrix Connector
 // =============================================================================
 
+/** A relay item with nothing to ask of the homeserver, now or later. */
+class NothingToSend extends Error {}
+
+function sentEventId(response: { event_id?: unknown } | null | undefined): string {
+  const eventId = response?.event_id
+  if (typeof eventId !== "string" || !eventId) throw new Error("the homeserver answered without an event id")
+  return eventId
+}
+
 export class MatrixConnector extends BaseConnector<RoomSession> {
   private matrix: MatrixClient | null = null
   private readonly encryptedRelations = new EncryptedRelations()
@@ -914,7 +923,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     let lastError = ""
     while (!this.stopping) {
       try {
-        const batch = await this.relay!.outbox("matrix", RELAY_OUTBOX_WAIT_MS, { reactions: true, stream: this.runId, syncedMs: this.syncedMs() })
+        const batch = await this.relay!.outbox("matrix", RELAY_OUTBOX_WAIT_MS, { reactions: true, redactions: true, stream: this.runId, syncedMs: this.syncedMs() })
         if (lastError) {
           this.log("[RELAY] outbox reachable again")
           lastError = ""
@@ -942,7 +951,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       // A 4xx other than rate limiting is a refusal that a retry cannot fix.
       // Anything else may have landed; the relay offers it again under the
       // same transaction id, which the homeserver deduplicates.
-      const definite = typeof status === "number" && status >= 400 && status < 500 && status !== 429
+      const definite = err instanceof NothingToSend || (typeof status === "number" && status >= 400 && status < 500 && status !== 429)
       const message = err instanceof Error ? err.message : String(err)
       this.logError(`[RELAY] post ${item.outboxId} failed${definite ? " (refused)" : ""}: ${message}`)
       await this.relay!.nack(item.outboxId, message, definite)
@@ -960,13 +969,16 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
    * emoji on the message, which is cosmetic; the relay never offers it again.
    */
   private async redactRelayReaction(item: OutboxItem, eventId: string): Promise<void> {
-    const path = `/_matrix/client/v3/rooms/${encodeURIComponent(item.roomId)}/redact/` +
-      `${encodeURIComponent(eventId)}/${encodeURIComponent(`${item.txnId}-redact`)}`
     try {
-      await this.matrix!.doRequest("PUT", path, null, {})
+      await this.redact(item.roomId, eventId, `${item.txnId}-redact`)
     } catch (err) {
       this.logError(`[RELAY] could not remove the earlier status reaction for ${item.outboxId}: ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+
+  private async redact(roomId: string, eventId: string, txnId: string): Promise<string> {
+    const path = `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/redact/${encodeURIComponent(eventId)}/${encodeURIComponent(txnId)}`
+    return sentEventId(await this.matrix!.doRequest("PUT", path, null, {}))
   }
 
   /**
@@ -978,6 +990,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private async sendRelayItem(item: OutboxItem): Promise<string> {
     // In cleartext, as Element sends its own reactions: the emoji is a status, never chat content.
     if (item.kind === "reaction") return this.sendRelayEvent(item, "m.reaction", relayReactionContent(item), false)
+    if (item.kind === "redaction") {
+      if (!item.redacts) throw new NothingToSend("it names no reaction to take back")
+      return this.redact(item.roomId, item.redacts, item.txnId)
+    }
     const body = this.safeOutboundText(item.text)
     const content: Record<string, unknown> = { msgtype: item.kind === "notice" ? "m.notice" : "m.text", body }
     if (FORMAT_HTML) {
@@ -1005,10 +1021,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
     const path = `/_matrix/client/v3/rooms/${encodeURIComponent(item.roomId)}/send/` +
       `${encodeURIComponent(eventType)}/${encodeURIComponent(item.txnId)}`
-    const response = await matrix.doRequest("PUT", path, null, payload)
-    const eventId = response?.event_id
-    if (typeof eventId !== "string" || !eventId) throw new Error("the homeserver answered without an event id")
-    return eventId
+    return sentEventId(await matrix.doRequest("PUT", path, null, payload))
   }
 
   private async updateTyping(rooms: string[]): Promise<void> {

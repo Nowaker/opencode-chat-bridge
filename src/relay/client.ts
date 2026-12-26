@@ -69,13 +69,16 @@ export class RelayClient {
   }
 
   /**
-   * `reactions`: this connector posts `reaction` items; without it the relay never offers them.
+   * `reactions`, `redactions`: this connector handles `reaction` or `redaction` items; without it the relay never offers them.
    * `stream`: this run of the connector, as in its typing reports.
    * `syncedMs`: the relay has everything that was sent or typed before it; left out until the connector has synced.
    */
-  outbox(route: RelayRoute, waitMs: number, options: { reactions?: boolean; stream?: string; syncedMs?: number } = {}): Promise<OutboxResponse> {
+  outbox(
+    route: RelayRoute, waitMs: number, options: { reactions?: boolean; redactions?: boolean; stream?: string; syncedMs?: number } = {},
+  ): Promise<OutboxResponse> {
     const query = new URLSearchParams({ route, waitMs: String(waitMs) })
     if (options.reactions) query.set("reactions", "1")
+    if (options.redactions) query.set("redactions", "1")
     if (options.stream !== undefined) query.set("stream", options.stream)
     if (options.syncedMs !== undefined) query.set("syncedMs", String(options.syncedMs))
     return this.call("GET", `/v1/outbox?${query}`, undefined, waitMs + 15_000)

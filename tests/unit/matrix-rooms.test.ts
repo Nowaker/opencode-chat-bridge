@@ -356,6 +356,15 @@ describe("rate limits", () => {
 })
 
 describe("the questions room", () => {
+  test("invites nobody unless the relay asks for it", () => {
+    const want = { requestId: "questions", kind: "questions", name: "Vibeterm questions", topic: "t" } as const
+    const inSpace = registry({ space: "!space:example.org" })
+    expect(createOptions(want, inSpace, BOT)).not.toHaveProperty("invite")
+    expect(createOptions({ ...want, invite: true }, inSpace, BOT)).toMatchObject({
+      invite: [OWNER], initial_state: [{ type: "m.room.encryption" }, { type: "m.space.parent" }, { type: "m.room.join_rules" }],
+    })
+  })
+
   test("is made like a project room, inside the Space, and listed in it", async () => {
     expect(createOptions({ requestId: "questions", kind: "questions", name: "Vibeterm questions", topic: "t" }, registry({ space: "!space:example.org" }), BOT)).toMatchObject({
       name: "Vibeterm questions",
