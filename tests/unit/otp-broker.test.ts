@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import type { Database } from "bun:sqlite"
 import { createHmac, randomBytes } from "crypto"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { apiCall, parseReceiptList, startApiServer } from "../../src/otp/api"
@@ -311,6 +311,17 @@ describe("login codes switch", () => {
     rmSync(f.script)
     expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
     expect((await f.phone("state")).json).toEqual({ state: "unknown", since: null, by: null, alreadyOut: null, unconfirmed: [] })
+  })
+
+  test("the script runs with the Bun link the broker was started by, not with the version behind it", async () => {
+    const dir = scratch()
+    const link = join(dir, "bun")
+    symlinkSync(process.execPath, link)
+    const script = join(dir, "switch.ts")
+    writeFileSync(script, `console.log(JSON.stringify({ state: "on", since: null, by: process.argv0, alreadyOut: null, unconfirmed: [] }))`)
+    const broker = Bun.spawn([link, "-e", `import { codesSwitch } from ${JSON.stringify(join(import.meta.dir, "../../src/otp/codes-switch.ts"))}
+console.log(JSON.stringify(await codesSwitch(${JSON.stringify(script)})()))`], { stdout: "pipe" })
+    expect(parseJson(await new Response(broker.stdout).text())).toMatchObject({ status: { state: "on", by: link } })
   })
 
   for (const moment of ["arrival", "claim", "repeat claim"]) {

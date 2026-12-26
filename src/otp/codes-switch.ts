@@ -1,9 +1,12 @@
 import { execFile } from "child_process"
 import { existsSync } from "fs"
-import { delimiter, dirname, resolve } from "path"
+import { delimiter, dirname, isAbsolute, resolve } from "path"
 import { int, isRecord, oneOf, record, ShapeError, strings, text } from "./guards"
 
 const STATES = ["on", "off", "stopping", "unknown"] as const
+
+/** The link the broker was started by. Bun reports the version behind it, which Homebrew removes with the next upgrade while the broker runs on. */
+const bun = isAbsolute(process.argv0) ? process.argv0 : process.execPath
 
 function parseStatus(value: unknown) {
   const body = record(value, "status")
@@ -45,8 +48,8 @@ export function codesSwitch(script: string, { readMs = 5000, stopMs = 10000 } = 
   return (stopId?: string): Promise<SwitchResult> => {
     if (!existsSync(path)) return Promise.resolve(unknown("not found"))
     return new Promise((done) => {
-      const child = execFile(process.execPath, ["--no-env-file", path, ...(stopId ? ["--json", "--id", stopId, "--from", "SMS Forward"] : ["--status", "--json"])], {
-        cwd: dirname(path), env: { ...process.env, PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter) },
+      const child = execFile(bun, ["--no-env-file", path, ...(stopId ? ["--json", "--id", stopId, "--from", "SMS Forward"] : ["--status", "--json"])], {
+        cwd: dirname(path), env: { ...process.env, PATH: [dirname(bun), process.env.PATH].filter(Boolean).join(delimiter) },
         timeout: stopId ? stopMs : readMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
       }, (error, stdout, stderr) => {
         if (error) {
