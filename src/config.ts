@@ -270,7 +270,7 @@ const defaultConfig: ChatBridgeConfig = {
   },
   matrix: {
     enabled: false,
-    homeserver: "https://matrix.org",
+    homeserver: "",  // No default, because the login is sent to the server named here
     userId: "",
     accessToken: "",
     password: "",  // For password-based login

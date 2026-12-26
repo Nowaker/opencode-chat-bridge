@@ -75,6 +75,8 @@ MATRIX_PASSWORD=your-bot-password
 # MATRIX_ACCESS_TOKEN=syt_xxxxx...
 ```
 
+The homeserver has no default. `matrix.homeserver` in `chat-bridge.json` comes first, then `MATRIX_HOMESERVER`. If neither names one, the connector ends with an error before it contacts any server.
+
 **Recommended:** Use password login. The bot obtains and caches an access token, validates it at startup, and logs in again only when Matrix rejects the cached token or it belongs to another user. Temporary network or homeserver failures do not replace the token.
 
 ## Step 4: Run the Connector

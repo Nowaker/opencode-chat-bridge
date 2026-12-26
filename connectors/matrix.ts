@@ -56,7 +56,7 @@ import {
 // =============================================================================
 
 const config = getConfig()
-const HOMESERVER = config.matrix.homeserver
+const HOMESERVER = config.matrix.homeserver || process.env.MATRIX_HOMESERVER || ""
 const ACCESS_TOKEN = config.matrix.accessToken || process.env.MATRIX_ACCESS_TOKEN
 const PASSWORD = config.matrix.password || process.env.MATRIX_PASSWORD
 const USER_ID = config.matrix.userId || process.env.MATRIX_USER_ID
@@ -204,6 +204,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   // ---------------------------------------------------------------------------
 
   async start(): Promise<void> {
+    if (!HOMESERVER) {
+      console.error("Error: matrix.homeserver in chat-bridge.json or MATRIX_HOMESERVER must be set")
+      process.exit(1)
+    }
     if (!ACCESS_TOKEN && !PASSWORD) {
       console.error("Error: Either MATRIX_ACCESS_TOKEN or MATRIX_PASSWORD must be set")
       console.error("Password-based login will save the token for future use.")
