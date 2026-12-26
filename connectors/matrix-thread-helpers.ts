@@ -276,11 +276,12 @@ export function extractReaction(event: any): { targetEventId: string; key: strin
 }
 
 /**
- * A message that answers a relay post by its short number, `Q5 2`. The relay
- * answers it only while that number is open, and says so when it is not.
+ * A message that answers a relay post by its number, `Q5 2`. The relay counts
+ * them up without end, takes the answer for the question of that number, and
+ * says so when there is none.
  */
 export function isShortIdAnswer(text: string): boolean {
-  return /^\s*q\d{1,3}(?=$|[\s:.,)-])/i.test(text)
+  return /^\s*q\d+(?=$|[\s:.,)-])/i.test(text)
 }
 
 /** The bot's status emoji (`item.text`) on the event `item.replyToEventId`, as an `m.reaction`. */

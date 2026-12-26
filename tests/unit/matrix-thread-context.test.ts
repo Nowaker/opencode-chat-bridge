@@ -345,11 +345,12 @@ describe("reactions and Q-number answers", () => {
     expect(extractReaction({ type: "m.reaction", content: {} })).toBeNull()
   })
 
-  test("Q5 and q12: count; a longer number or a word starting with q does not", () => {
+  test("Q5, q12: and Q1042 count, however long the number is; a word starting with q does not", () => {
     expect(isShortIdAnswer("Q5 2")).toBe(true)
     expect(isShortIdAnswer("q12: a, after lunch")).toBe(true)
+    expect(isShortIdAnswer("Q1042 2")).toBe(true)
     expect(isShortIdAnswer("Q5")).toBe(true)
-    expect(isShortIdAnswer("Q2026 plan")).toBe(false)
+    expect(isShortIdAnswer("Q5th")).toBe(false)
     expect(isShortIdAnswer("Quick question")).toBe(false)
   })
 })
