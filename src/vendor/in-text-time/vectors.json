@@ -10,8 +10,8 @@
   },
   {
     "name": "applies the compact positive offset across the previous UTC date",
-    "text": "2026-11-28 00:05+0130.",
-    "expected": [{ "start": 0, "end": 21, "instant": 1795818900000, "precision": "minute", "inferredDate": false, "original": "2026-11-28 00:05+0130" }]
+    "text": "2026-11-28 00:05+0330.",
+    "expected": [{ "start": 0, "end": 21, "instant": 1795811700000, "precision": "minute", "inferredDate": false, "original": "2026-11-28 00:05+0330" }]
   },
   {
     "name": "applies the colon negative offset across the next UTC date",
@@ -76,6 +76,27 @@
     "name": "rejects unsupported date separators and malformed spellings without bare fallback",
     "text": "2026/11/28 12:34Z; 2026-11-2 12:34Z; 2026-11-28  12:34Z; 2026-11-28\t12:34Z; 2026-11-28t12:34Z; 2026-11-28T 12:34Z; 2026-11-28T12:34z; 2026-11-28T12:34",
     "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "leaves dated ranges with impossible offsets unchanged",
+    "text": "2026-11-27 16:20-16:23 CST; 2026-11-27T16:20-16:23; 2026-11-27 09:20-09:45; between 2026-11-27 11:50-12:05 and later",
+    "expected": []
+  },
+  {
+    "name": "leaves ambiguous space-separated minute ranges unchanged",
+    "text": "2026-11-27 09:00-10:00; 2026-11-27 04:20-06:00; 2026-11-27 04:20-09:30",
+    "expected": []
+  },
+  {
+    "name": "leaves joined undated ranges unchanged even with a creation date and UTC suffixes",
+    "text": "16:20-16:23; 16:20-16:23Z; 16:20Z-16:23Z",
+    "createdAt": 1795824000000,
+    "expected": []
+  },
+  {
+    "name": "rejects offsets outside real zone bounds and unused fractional offsets",
+    "text": "2026-11-27T09:20-13:00; 2026-11-27T09:20-12:30; 2026-11-27T09:20+15:00; 2026-11-27T09:20+14:45; 2026-11-27T09:20+05:15; 2026-11-27T09:20-05:30; 2026-11-27T09:20+00:30",
     "expected": []
   },
   {
