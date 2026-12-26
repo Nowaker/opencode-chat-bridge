@@ -22,15 +22,15 @@ test.each([
   },
   {
     name: "canonicalizes an offset across a date rollover without losing source precision",
-    text: "Started 2026-11-29 00:05:12.007900+0130.",
+    text: "Started 2026-11-29 00:05:12.007900+0330.",
     context: chicago,
-    expected: "Started 16:35:12.007 CST (2026-11-28T22:35:12.007900Z).",
+    expected: "Started 14:35:12.007 CST (2026-11-28T20:35:12.007900Z).",
   },
   {
     name: "does not invent seconds or fractions for a minute-precision offset",
-    text: "Started 2026-11-29T00:00+00:30.",
+    text: "Started 2026-11-29T00:00+05:45.",
     context: chicago,
-    expected: "Started 17:30 CST (2026-11-28T23:30Z).",
+    expected: "Started 12:15 CST (2026-11-28T18:15Z).",
   },
   {
     name: "resolves daylight saving at the timestamp, not at presentation time",

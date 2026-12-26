@@ -16,6 +16,8 @@ const DATE = /^(\d{4})-(\d{2})-(\d{2})$/u;
 const JOINED_LEFT = /(?:[\p{L}\p{M}\p{N}_/\\@#%+\-]|[\p{L}\p{M}\p{N}_][.:])$/u;
 const JOINED_RIGHT = /^(?:[\p{L}\p{M}\p{N}_/\\@#%&=+\-]|[.:][\p{L}\p{M}\p{N}_])/u;
 const DATE_LIMIT_MS = 8_640_000_000_000_000;
+// Non-whole-hour civil offsets, including seasonal offsets, in signed minutes.
+const FRACTIONAL_OFFSETS = new Set([-570, -210, -150, 210, 270, 330, 345, 390, 525, 570, 630, 765, 825]);
 
 function utcMidnight(date: string): number {
   const fields = DATE.exec(date);
@@ -71,11 +73,17 @@ export function findInTextTimes(text: string, createdAt?: number | undefined): r
     const milliseconds = Number(fraction?.slice(0, 3).padEnd(3, "0") ?? 0);
     const offsetHour = Number(offsetHours ?? 0);
     const offsetMinute = Number(offsetMinutes ?? 0);
-    if (hours > 23 || minutes > 59 || seconds > 59 || offsetHour > 23 || offsetMinute > 59) continue;
+    if (hours > 23 || minutes > 59 || seconds > 59 || offsetMinute > 59) continue;
+
+    const clockMinutes = hours * 60 + minutes;
+    const offsetMagnitude = offsetHour * 60 + offsetMinute;
+    const offset = sign === "-" ? -offsetMagnitude : offsetMagnitude;
+    if (offset < -12 * 60 || offset > 14 * 60 || (offsetMinute !== 0 && !FRACTIONAL_OFFSETS.has(offset))) continue;
+    // A later clock after a dash can be a range, not a negative UTC offset.
+    if (separator === " " && second === undefined && sign === "-" && zone?.includes(":") && offsetMagnitude > clockMinutes) continue;
 
     const midnight = date === undefined ? creationMidnight : utcMidnight(date);
-    const offset = (offsetHour * 60 + offsetMinute) * (sign === "-" ? -1 : 1);
-    const instant = midnight + ((hours * 60 + minutes - offset) * 60 + seconds) * 1000 + milliseconds;
+    const instant = midnight + ((clockMinutes - offset) * 60 + seconds) * 1000 + milliseconds;
     if (Number.isNaN(instant) || Math.abs(instant) > DATE_LIMIT_MS) continue;
     spans.push({
       start, end, instant, inferredDate, original,

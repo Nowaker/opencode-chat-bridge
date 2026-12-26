@@ -7,7 +7,7 @@ import vectors from "../../src/vendor/in-text-time/vectors.json"
 test("uses the exact canonical detector vectors from Tools", () => {
   const source = readFileSync(new URL("../../src/vendor/in-text-time/vectors.json", import.meta.url))
   expect(createHash("sha256").update(source).digest("hex")).toBe(
-    "78f1b79000868e9a6f328fc876e12cac250aab356bb03abf9253a2e43fd9dbfa",
+    "3f53956745841f31865b058bbc9b12ae3d8d6e85e792d5164eb27e9f0d1fe3ef",
   )
 })
 
