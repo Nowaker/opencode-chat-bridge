@@ -952,8 +952,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const timedOut = Promise.withResolvers<never>()
     const expire = () => timedOut.reject(deadline?.reason)
     deadline?.addEventListener("abort", expire, { once: true })
+    const send = this.sendRelayItem(item, deadline)
     try {
-      const send = this.sendRelayItem(item, deadline)
       chatEventId = await (deadline ? Promise.race([send, timedOut.promise]) : send)
     } catch (err) {
       const status = (err as { statusCode?: unknown })?.statusCode
@@ -966,14 +966,20 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       const nack = this.relay!.nack(item.outboxId, message, definite)
         .catch((nackErr) => this.logError(`[RELAY] nack of ${item.outboxId} failed:`, nackErr))
       if (!deadline?.aborted) await nack
+      // Giving up waiting doesn't call the request back, so the homeserver may still take it.
+      else void send.then((late) => this.confirmRelayItem(item, late), () => {})
       return
     } finally {
       deadline?.removeEventListener("abort", expire)
     }
+    await this.confirmRelayItem(item, chatEventId)
+    if (item.kind === "reaction" && item.redacts) await this.redactRelayReaction(item, item.redacts)
+  }
+
+  private async confirmRelayItem(item: OutboxItem, chatEventId: string): Promise<void> {
     this.log(`[RELAY] posted ${item.outboxId} as ${chatEventId}`)
     await this.relay!.ack(item.outboxId, chatEventId)
       .catch((ackErr) => this.logError(`[RELAY] ack of ${item.outboxId} failed; it will be offered again under the same transaction id:`, ackErr))
-    if (item.kind === "reaction" && item.redacts) await this.redactRelayReaction(item, item.redacts)
   }
 
   /**

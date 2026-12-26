@@ -10,6 +10,7 @@ function setup() {
   const answers: Array<Record<string, unknown> | Error | Promise<Record<string, unknown>>> = []
   const told: unknown[][] = []
   const firstRequest = Promise.withResolvers<void>()
+  const firstAck = Promise.withResolvers<void>()
   const connector = new MatrixConnector()
   Object.assign(connector, {
     matrix: {
@@ -22,12 +23,12 @@ function setup() {
       },
     },
     relay: {
-      ack: async (...args: unknown[]) => { told.push(["ack", ...args]) },
+      ack: async (...args: unknown[]) => { told.push(["ack", ...args]); firstAck.resolve() },
       nack: async (...args: unknown[]) => { told.push(["nack", ...args]) },
     },
   })
   const deliver = (item: OutboxItem): Promise<void> => Reflect.get(connector, "deliverRelayItem").call(connector, item)
-  return { requests, answers, told, deliver, firstRequest: firstRequest.promise }
+  return { requests, answers, told, deliver, firstRequest: firstRequest.promise, firstAck: firstAck.promise }
 }
 
 function item(overrides: Partial<OutboxItem>): OutboxItem {
@@ -95,9 +96,31 @@ describe("a post that has to say something else", () => {
       answers.push({ event_id: "$first" })
       await deliver(edit)
       expect(requests.map(({ path }) => path.split("/").at(-1))).toEqual([edit.txnId, "aibr-obx_next", edit.txnId])
-      expect(told.slice(1)).toEqual([["ack", "obx_next", "$event2"], ["ack", edit.outboxId, "$first"]])
+      // The first attempt is confirmed when it arrives after all, and the retry is told the same event.
+      expect(told.slice(1)).toEqual([["ack", "obx_next", "$event2"], ["ack", edit.outboxId, "$first"], ["ack", edit.outboxId, "$first"]])
     } finally {
       first.resolve({ event_id: "$first" })
+      timer.mockRestore()
+    }
+  })
+
+  test("a timed-out edit that the homeserver takes after all is confirmed then", async () => {
+    const { answers, told, deliver, firstRequest, firstAck } = setup()
+    const deadline = new AbortController()
+    const late = Promise.withResolvers<Record<string, unknown>>()
+    answers.push(late.promise)
+    const timer = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal)
+    try {
+      const delivered = deliver(item({ kind: "edit", text: "Now three options" }))
+      await firstRequest
+      deadline.abort()
+      await delivered
+      expect(told.map(([what]) => what)).toEqual(["nack"])
+
+      late.resolve({ event_id: "$late" })
+      await firstAck
+      expect(told.at(-1)).toEqual(["ack", "obx_1", "$late"])
+    } finally {
       timer.mockRestore()
     }
   })
