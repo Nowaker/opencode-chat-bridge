@@ -42,7 +42,6 @@ import { ACPClient, type ImageContent, type PermissionRequest } from "../src"
 import { getConfig } from "../src/config"
 import { tryExclusiveLock } from "../src/file-lock"
 import { cleanACPResponse, presentACPResponse } from "../src/response-presentation"
-import { marked } from "marked"
 import {
   BaseConnector,
   type BaseSession,
@@ -120,6 +119,7 @@ import { downloadMatrixAudio, matrixAudio, matrixVoiceRequest, type MatrixAudio,
 import type { InboundRequest, OutboxItem, TypingRequest } from "../src/relay/types"
 import { TypingAwareClient, TypingForwarder } from "./matrix-typing"
 import { inviteDecision } from "./matrix-invites"
+import { matrixHtml } from "./matrix-html"
 import { hierarchyNext, RoomSync, spaceChildren, type MatrixRoomsPort } from "./matrix-rooms"
 
 // Relay mode: this container is transport only. Accepted messages go to
@@ -290,7 +290,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     try {
       const text = this.safeOutboundText(rawText)
       if (FORMAT_HTML) {
-        const html = await marked.parse(text)
+        const html = matrixHtml(text)
         await this.matrix!.sendMessage(roomId, {
           msgtype: "m.text",
           body: text,
@@ -321,7 +321,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
         let content: any
         if (FORMAT_HTML) {
-          const html = await marked.parse(text)
+          const html = matrixHtml(text)
           content = {
             msgtype: "m.text",
             body: text,
@@ -1000,7 +1000,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     if (FORMAT_HTML) {
       content.format = "org.matrix.custom.html"
       // A relay post keeps its line breaks: a question's header, text and options are separate lines.
-      content.formatted_body = await marked.parse(body, { breaks: true })
+      content.formatted_body = matrixHtml(body, { breaks: true })
     }
     if (item.threadRootId) {
       content["m.relates_to"] = buildThreadRelation(item.threadRootId, item.replyToEventId || item.threadRootId)

@@ -751,8 +751,10 @@ text clients (IRC bridges, etc.) see the unformatted fallback.
 | With `formatHtml: false` (default) | With `formatHtml: true` |
 |-------------------------------------|-------------------------|
 | `sendText()` - plain text only | `sendMessage()` with `format: org.matrix.custom.html` |
-| Markdown syntax visible as raw text | Tables, bold, lists rendered natively |
+| Markdown syntax visible as raw text | Bold, lists, links and code rendered natively |
 | Works on all clients equally | HTML for Matrix, plain text fallback for others |
+
+Element X shows no tables, images or checkboxes in a message. A table is therefore sent as a list with one entry per row, an image as a link and a checkbox as ☑ or ☐. Text that looks like an HTML tag stays text, except `<br>`.
 
 ### When to use it
 
