@@ -4,7 +4,7 @@ import { isRecord } from "../otp/guards"
 import type { ReplyDisposition } from "./dedicated-attempts"
 import { canonicalAccountJid, DedicatedRefusal } from "./dedicated-config"
 import type { DedicatedConfig } from "./dedicated-config"
-import { bindOwner, familyRosterMatches, memberJids, oneAiMessage, providerMessageId } from "./dedicated-scope"
+import { bindOwner, familyRosterMatches, memberJids, oneAiMessage, personForParticipant, providerMessageId } from "./dedicated-scope"
 import type { AiParent } from "./dedicated-scope"
 import { FamilyNotificationNotSubmitted } from "./family-notify"
 
@@ -27,7 +27,7 @@ const phoneAlreadyAsked: CacheStore = {
 }
 
 /** Without `aiGroupJid` the connection can only look: nothing it can send has a target. */
-export type ProviderScope = Pick<DedicatedConfig, "ownerJid" | "family"> & { readonly aiGroupJid?: string }
+export type ProviderScope = Pick<DedicatedConfig, "ownerJid" | "family" | "people"> & { readonly aiGroupJid?: string }
 /** Without a version, the socket announces the one its Baileys was released with. */
 export type ProviderFactory = (version?: WAVersion) => Provider
 export interface Provider {
@@ -214,11 +214,15 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
         return Object.values(await socket.groupFetchAllParticipating())
       },
       sendReply(parent, text, signal) {
-        const valid = (): boolean => !signal.aborted && parent.replyBy > Date.now() &&
-          bindOwner(socket.authState.creds.me, config.ownerJid)?.has(parent.participantJid) === true
-        return inTurn(async () => {
+        const authorizedOwner = (): ReadonlySet<string> | undefined => {
           const owner = bindOwner(socket.authState.creds.me, config.ownerJid)
+          if (owner && (owner.has(parent.participantJid) || personForParticipant(config.people, owner, parent.participantJid))) return owner
+        }
+        const valid = (): boolean => !signal.aborted && parent.replyBy > Date.now() && authorizedOwner() !== undefined
+        return inTurn(async () => {
+          const owner = authorizedOwner()
           if (ending || !owner || !valid() || parent.groupJid !== config.aiGroupJid || !providerMessageId(parent.eventId)) return { kind: "refused" }
+          const readers = new Set([...owner, ...(config.people ?? []).flatMap(({ jids }) => jids)])
           // Baileys quotes its PN for fromMe. Preserve the checked on-wire participant instead, including LID groups.
           const quoted: WAMessage = {
             key: { remoteJid: config.aiGroupJid, id: parent.eventId, participant: parent.participantJid, fromMe: false },
@@ -230,7 +234,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
           signal.addEventListener("abort", cancel, { once: true })
           const expiry = setTimeout(cancel, parent.replyBy - Date.now())
           try {
-            return await submit({ group: config.aiGroupJid, readers: owner, quoted }, text, valid)
+            return await submit({ group: config.aiGroupJid, readers, quoted }, text, valid)
           } finally {
             signal.removeEventListener("abort", cancel)
             clearTimeout(expiry)

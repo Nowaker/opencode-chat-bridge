@@ -10,6 +10,7 @@ import { ReplyAttempts } from "../../src/whatsapp/dedicated-attempts"
 import type { ReplyDisposition } from "../../src/whatsapp/dedicated-attempts"
 import { AcceptedPosts, DedicatedRelay } from "../../src/whatsapp/dedicated-relay"
 import { bindOwner, REPLY_WINDOW_MS } from "../../src/whatsapp/dedicated-scope"
+import type { AiScope } from "../../src/whatsapp/dedicated-scope"
 
 const route = { ownerJid: "15550001111@s.whatsapp.net", aiGroupJid: "12000000001@g.us" }
 const lid = "19991110000@lid"
@@ -25,7 +26,7 @@ const reply: OutboxItem = {
   threadRootId: eventId, text: "ready", kind: "reply", replyBy: postedAt + REPLY_WINDOW_MS,
 }
 
-function fixture() {
+function fixture(people?: AiScope["people"]) {
   const directory = mkdtempSync(join(tmpdir(), "whatsapp-dedicated-test-"))
   const inbox = new Map<string, InboundRequest>()
   const sends: string[] = []
@@ -45,7 +46,7 @@ function fixture() {
 
   /** The same process on a new connection. */
   const reconnect = (liveSince: number): DedicatedRelay => new DedicatedRelay({
-    scope: { route, owner, liveSince }, signal: stop.signal,
+    scope: { route: people === undefined ? route : { ...route, people }, owner, liveSince }, signal: stop.signal,
     sendReply: async (parent, text, signal) => {
       sends.push(`${parent.groupJid}/${parent.eventId}/${parent.participantJid}:${text}`)
       return waitForInvalidation ? waitForInvalidation(signal) : outcome
@@ -109,6 +110,18 @@ function fixture() {
 }
 
 describe("dedicated WhatsApp transport", () => {
+  test("requires both participant ids to belong to the same configured person", async () => {
+    const alex = { name: "Alex", jids: ["15550100199@s.whatsapp.net", "123456789012345@lid"] } as const
+    const sam = { name: "Sam", jids: ["15550100198@s.whatsapp.net", "123456789012346@lid"] } as const
+    using f = fixture([alex, sam])
+    const guest = { ...message.key, participant: alex.jids[1], fromMe: false }
+    await f.connect().ingest({ type: "notify", messages: [
+      { ...message, key: { ...guest, id: "CROSSED", participantAlt: sam.jids[0] } },
+      { ...message, key: { ...guest, id: "ALLOWED", participantAlt: alex.jids[0] } },
+    ] })
+    expect([...f.inbox.values()].map(({ eventId, sender }) => [eventId, sender])).toEqual([["ALLOWED", alex.jids[0]]])
+  })
+
   test("forwards stable IDs for a fresh self command and sends one marked, group-pinned reply for that parent", async () => {
     using f = fixture()
     const transport = f.connect()

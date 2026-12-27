@@ -1,14 +1,15 @@
 import { lstatSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 import type { BaileysEventMap, GroupMetadata } from "baileys"
+import { isRecord } from "../otp/guards"
 import { writePrivateText } from "../otp/private-files"
 import { linkedAccount, loadDedicatedAuth, lockDedicatedAuth } from "./dedicated-auth"
-import { DedicatedRefusal, parseConfig } from "./dedicated-config"
-import type { DedicatedConfig } from "./dedicated-config"
+import { DedicatedRefusal, parseConfig, personName, readPrivateJson } from "./dedicated-config"
+import type { AllowedPerson, DedicatedConfig } from "./dedicated-config"
 import { disconnect } from "./dedicated-connection"
 import { closeCode, dedicatedProvider, newestVersion } from "./dedicated-provider"
 import type { OpenWire, Provider } from "./dedicated-provider"
-import { bindOwner, familyRosterMatches, otherMember } from "./dedicated-scope"
+import { bindOwner, contactAliases, familyRosterMatches, otherMember } from "./dedicated-scope"
 import type { BoundOwner } from "./dedicated-scope"
 
 const CONNECT_TIMEOUT_MS = 60_000
@@ -21,6 +22,48 @@ export class SetupRefusal extends Error {
 }
 
 type GroupNames = { readonly aiGroup: string; readonly familyGroup?: string | undefined }
+type RequestedPerson = { readonly name: string; readonly phoneJid: string }
+
+function readPeople(root: string): RequestedPerson[] {
+  const invalid = () => new SetupRefusal("whatsapp-people.json must be a private 0600 JSON file listing a name and international phone number for each person.")
+  let value: unknown
+  try {
+    value = readPrivateJson(join(root, "whatsapp-people.json"))
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return []
+    throw invalid()
+  }
+  if (!Array.isArray(value)) throw invalid()
+  return value.map((entry: unknown) => {
+    if (!isRecord(entry) || Object.keys(entry).length !== 2 || !personName(entry.name) ||
+        typeof entry.phone !== "string" || !/^\+?[0-9 ().-]+$/.test(entry.phone)) throw invalid()
+    const phone = entry.phone.replace(/[^0-9]/g, "")
+    if (!/^[1-9]\d{0,14}$/.test(phone)) throw invalid()
+    return { name: entry.name, phoneJid: `${phone}@s.whatsapp.net` }
+  })
+}
+
+function choosePeople(group: GroupMetadata, requested: readonly RequestedPerson[], owner: BoundOwner): AllowedPerson[] {
+  if (!requested.length) return []
+  const roster = group.participants.map(contactAliases)
+  const seen = new Set<string>()
+  return requested.map(({ name, phoneJid }) => {
+    if (owner.has(phoneJid)) throw new SetupRefusal(`${name} is already the owner.`)
+    const matching = roster.filter((aliases) => aliases?.has(phoneJid))
+    const [member] = matching
+    if (!member) throw new SetupRefusal(`${name} isn't in "${group.subject}". Add them to the group on the phone first.`)
+    if ([...member].some((jid) => owner.has(jid))) throw new SetupRefusal(`${name} is already the owner.`)
+    const lid = [...member].find((jid) => jid.endsWith("@lid"))
+    const jids: AllowedPerson["jids"] = lid === undefined ? [phoneJid] : [phoneJid, lid]
+    for (const jid of jids) {
+      if (seen.has(jid) || roster.filter((aliases) => aliases?.has(jid)).length !== 1) {
+        throw new SetupRefusal(`${name} shares a WhatsApp identity with another member or grant.`)
+      }
+      seen.add(jid)
+    }
+    return { name, jids }
+  })
+}
 
 function named(groups: readonly GroupMetadata[], name: string): GroupMetadata {
   const label = (value: string): string => value.normalize("NFC").trim()
@@ -31,13 +74,18 @@ function named(groups: readonly GroupMetadata[], name: string): GroupMetadata {
     : `This account is in no group named "${name}" (${groups.length} checked).`)
 }
 
-function chooseGroups(groups: readonly GroupMetadata[], names: GroupNames, owner: BoundOwner, socketPath: string): {
-  readonly config: Pick<DedicatedConfig, "aiGroupJid" | "family">
+function chooseGroups(groups: readonly GroupMetadata[], names: GroupNames, owner: BoundOwner, options: { readonly socketPath: string; readonly requested: readonly RequestedPerson[] }): {
+  readonly config: Pick<DedicatedConfig, "aiGroupJid" | "family" | "people">
   readonly summary: string[]
 } {
   const ai = named(groups, names.aiGroup)
-  const summary = [`AI group "${names.aiGroup}": ${ai.participants.length} member(s).`]
-  if (names.familyGroup === undefined) return { config: { aiGroupJid: ai.id }, summary }
+  const people = choosePeople(ai, options.requested, owner)
+  const config = { aiGroupJid: ai.id, ...(people.length ? { people } : {}) }
+  const summary = [
+    `AI group "${names.aiGroup}": ${ai.participants.length} member(s).`,
+    people.length ? `May prompt there besides you: ${people.map(({ name }) => name).join(", ")}.` : "Nobody besides you may prompt there.",
+  ]
+  if (names.familyGroup === undefined) return { config, summary }
 
   const group = named(groups, names.familyGroup)
   if (group.id === ai.id) throw new SetupRefusal("The AI group and the family group must be two different groups.")
@@ -45,9 +93,9 @@ function chooseGroups(groups: readonly GroupMetadata[], names: GroupNames, owner
   if (!memberJid || group.participants.length !== 2) {
     throw new SetupRefusal(`"${names.familyGroup}" has ${group.participants.length} member(s). It must hold you and exactly one other person.`)
   }
-  const family = { groupJid: group.id, memberJid, socketPath }
+  const family = { groupJid: group.id, memberJid, socketPath: options.socketPath }
   if (!familyRosterMatches(group, family, owner)) throw new SetupRefusal(`"${names.familyGroup}" is not an ordinary two-person group.`)
-  return { config: { aiGroupJid: ai.id, family }, summary: [...summary, `Family group "${names.familyGroup}": you and one other person.`] }
+  return { config: { ...config, family }, summary: [...summary, `Family group "${names.familyGroup}": you and one other person.`] }
 }
 
 /** "outdated" when WhatsApp no longer takes the version this connection announced. */
@@ -88,6 +136,7 @@ function privateRoot(path: string): string {
  */
 export async function configureDedicated(dir: string, names: GroupNames, openWire?: OpenWire, newest = newestVersion): Promise<string[]> {
   const root = privateRoot(dir)
+  const requested = readPeople(root)
   const authDir = join(root, "whatsapp-linked-auth")
   using _lock = lockDedicatedAuth(authDir)
   const ownerJid = linkedAccount(authDir)
@@ -101,7 +150,7 @@ export async function configureDedicated(dir: string, names: GroupNames, openWir
     if (version) groups = await readGroups(connect(version))
   }
   if (groups === "outdated") throw new SetupRefusal("WhatsApp refused this client as too old (code 405). Baileys needs an update.")
-  const { config: chosen, summary } = chooseGroups(groups, names, owner, join(root, "whatsapp-notify", "notify.sock"))
+  const { config: chosen, summary } = chooseGroups(groups, names, owner, { socketPath: join(root, "whatsapp-notify", "notify.sock"), requested })
   const config = parseConfig({
     authDir, stateDir: join(root, "whatsapp-state"), relaySocketPath: join(root, "whatsapp-relay", "relay.sock"), ownerJid, ...chosen,
   })

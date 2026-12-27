@@ -7,6 +7,7 @@ import { silenceDedicatedConsole } from "../src/whatsapp/dedicated-console"
 const USAGE = `Usage: bun --no-env-file scripts/whatsapp-configure.ts --dir PRIVATE_DIR --ai-group NAME [--family-group NAME]
   Reads the group list of the device linked in PRIVATE_DIR/whatsapp-linked-auth once and writes
   PRIVATE_DIR/whatsapp-dedicated.json for whatsapp-dedicated.ts. Group names must match exactly.
+  If present, PRIVATE_DIR/whatsapp-people.json (0600) lists named AI group members to allow.
   Stop whatsapp-dedicated.ts first. Sends nothing, and prints names and member counts, never ids.
 Exit status: 0 saved; 1 no connection, try again; 2 refused; 3 the device is logged out.
 `

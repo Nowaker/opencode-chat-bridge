@@ -5,7 +5,7 @@ import { isRecord, isSafeInt } from "../otp/guards"
 import { RelayError } from "../relay/client"
 import type { RelayClient } from "../relay/client"
 import type { InboundRequest } from "../relay/types"
-import { observeLiveOwner, oneAiMessage, providerMessageId, REPLY_WINDOW_MS } from "./dedicated-scope"
+import { observeLivePost, oneAiMessage, providerMessageId, REPLY_WINDOW_MS } from "./dedicated-scope"
 import type { AiParent, LiveScope, Upsert } from "./dedicated-scope"
 import type { ReplyAttempts, ReplyDisposition } from "./dedicated-attempts"
 
@@ -77,7 +77,7 @@ export class DedicatedRelay {
     const offers: Promise<void>[] = []
     for (const message of messages) {
       if (this.session.signal.aborted) break
-      const observed = observeLiveOwner(message, this.session.scope, observedAt)
+      const observed = observeLivePost(message, this.session.scope, observedAt)
       if (!observed || posts.invalidated.has(observed.eventId)) continue
       const { command } = observed
       const previous = posts.parents.get(observed.eventId)?.parent

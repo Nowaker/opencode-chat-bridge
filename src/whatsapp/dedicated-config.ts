@@ -14,6 +14,11 @@ export type FamilyConfig = {
   readonly socketPath: string
 }
 
+export type AllowedPerson = {
+  readonly name: string
+  readonly jids: readonly [string, ...string[]]
+}
+
 export type DedicatedConfig = {
   readonly authDir: string
   readonly stateDir: string
@@ -21,6 +26,7 @@ export type DedicatedConfig = {
   readonly ownerJid: string
   readonly aiGroupJid: string
   readonly family?: FamilyConfig
+  readonly people?: readonly AllowedPerson[]
 }
 
 const ACCOUNT_JID = /^([1-9]\d{0,19})(?::\d{1,4})?@(s\.whatsapp\.net|lid)$/
@@ -36,6 +42,31 @@ function exactAccountJid(value: unknown): string {
   const jid = canonicalAccountJid(value)
   if (!jid || jid !== value) throw new DedicatedRefusal("config")
   return jid
+}
+
+export function personName(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && [...value].length <= 40 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)
+}
+
+function parsePeople(value: unknown, ownerJid: string): readonly AllowedPerson[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new DedicatedRefusal("config")
+  const seen = new Set([ownerJid])
+  return value.map((entry: unknown) => {
+    if (!isRecord(entry) || Object.keys(entry).length !== 2 || !personName(entry.name) || !Array.isArray(entry.jids) || entry.jids.length > 2) {
+      throw new DedicatedRefusal("config")
+    }
+    const [phone, lid] = entry.jids.map(exactAccountJid)
+    if (!phone || !/^[1-9]\d{0,14}@s\.whatsapp\.net$/.test(phone) || (lid !== undefined && !lid.endsWith("@lid"))) {
+      throw new DedicatedRefusal("config")
+    }
+    const jids: AllowedPerson["jids"] = lid === undefined ? [phone] : [phone, lid]
+    for (const jid of jids) {
+      if (seen.has(jid)) throw new DedicatedRefusal("config")
+      seen.add(jid)
+    }
+    return { name: entry.name, jids }
+  })
 }
 
 function exactGroupJid(value: unknown): string {
@@ -65,7 +96,7 @@ function overlaps(first: string, second: string): boolean {
 }
 
 export function parseConfig(value: unknown): DedicatedConfig {
-  if (!isRecord(value) || Object.keys(value).some((key) => !["authDir", "stateDir", "relaySocketPath", "ownerJid", "aiGroupJid", "family"].includes(key))) {
+  if (!isRecord(value) || Object.keys(value).some((key) => !["authDir", "stateDir", "relaySocketPath", "ownerJid", "aiGroupJid", "family", "people"].includes(key))) {
     throw new DedicatedRefusal("config")
   }
   const authDir = absolutePath(value.authDir)
@@ -76,7 +107,9 @@ export function parseConfig(value: unknown): DedicatedConfig {
   if (basename(authDir) !== "whatsapp-linked-auth" || overlaps(authDir, stateDir) || overlaps(authDir, relaySocketPath)) {
     throw new DedicatedRefusal("config")
   }
-  if (value.family === undefined) return { authDir, stateDir, relaySocketPath, ownerJid, aiGroupJid }
+  const people = parsePeople(value.people, ownerJid)
+  const base = { authDir, stateDir, relaySocketPath, ownerJid, aiGroupJid, ...(people.length ? { people } : {}) }
+  if (value.family === undefined) return base
   if (!isRecord(value.family) || Object.keys(value.family).some((key) => !["groupJid", "memberJid", "socketPath"].includes(key))) {
     throw new DedicatedRefusal("config")
   }
@@ -88,7 +121,7 @@ export function parseConfig(value: unknown): DedicatedConfig {
   if (family.groupJid === aiGroupJid || family.memberJid === ownerJid || family.socketPath === relaySocketPath || overlaps(authDir, family.socketPath)) {
     throw new DedicatedRefusal("config")
   }
-  return { authDir, stateDir, relaySocketPath, ownerJid, aiGroupJid, family }
+  return { ...base, family }
 }
 
 /** Open an owned regular 0600 file without following a symlink or blocking on a FIFO. */

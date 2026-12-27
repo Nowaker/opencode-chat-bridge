@@ -2,13 +2,13 @@ import type { BaileysEventMap, Contact, GroupMetadata, WAMessage } from "baileys
 import type { InboundRequest } from "../relay/types"
 import { DEFAULT_AI_PREFIX, WHATSAPP_MAX_MESSAGE_LENGTH } from "../whatsapp-format"
 import { canonicalAccountJid } from "./dedicated-config"
-import type { DedicatedConfig, FamilyConfig } from "./dedicated-config"
+import type { AllowedPerson, DedicatedConfig, FamilyConfig } from "./dedicated-config"
 
 export const REPLY_WINDOW_MS = 600_000
 const MAX_INBOUND_LENGTH = 32_000
 export type Upsert = BaileysEventMap["messages.upsert"]
 
-export type AiScope = Pick<DedicatedConfig, "ownerJid" | "aiGroupJid">
+export type AiScope = Pick<DedicatedConfig, "ownerJid" | "aiGroupJid" | "people">
 export type BoundOwner = ReadonlySet<string>
 export type LiveScope = {
   readonly route: AiScope
@@ -29,7 +29,7 @@ export function providerMessageId(value: unknown): value is string {
   return typeof value === "string" && value === value.trim() && /^[A-Za-z0-9_-]{1,128}$/.test(value)
 }
 
-function contactAliases(contact: Contact): BoundOwner | undefined {
+export function contactAliases(contact: Contact): BoundOwner | undefined {
   const primary = canonicalAccountJid(contact.id)
   const lid = canonicalAccountJid(contact.lid)
   const pn = canonicalAccountJid(contact.phoneNumber)
@@ -38,6 +38,10 @@ function contactAliases(contact: Contact): BoundOwner | undefined {
   const other = primary.endsWith("@lid") ? lid : pn
   if (other && other !== primary) return
   return new Set([primary, ...(lid ? [lid] : []), ...(pn ? [pn] : [])])
+}
+
+export function personForParticipant(people: AiScope["people"], owner: BoundOwner, participant: string): AllowedPerson | undefined {
+  return people?.find(({ jids }) => jids.includes(participant) && !jids.some((jid) => owner.has(jid)))
 }
 
 /** Alias authority comes only from bound socket identity, never the incoming stanza. */
@@ -97,19 +101,28 @@ function postedMillis(timestamp: WAMessage["messageTimestamp"]): number | undefi
 }
 
 type AiCommand = { readonly inbound: InboundRequest; readonly parent: AiParent }
-type OwnerObservation = { readonly eventId: string; readonly command?: AiCommand }
+type PostObservation = { readonly eventId: string; readonly command?: AiCommand }
 
-export function observeLiveOwner(
+export function observeLivePost(
   message: WAMessage,
   scope: LiveScope,
   now: number,
-): OwnerObservation | undefined {
+): PostObservation | undefined {
   const { key } = message
   const { aiGroupJid, ownerJid } = scope.route
-  if (key.remoteJid !== aiGroupJid || key.fromMe !== true || !providerMessageId(key.id)) return
+  if (key.remoteJid !== aiGroupJid || !providerMessageId(key.id)) return
   const participantJid = canonicalAccountJid(key.participant)
   const alternative = canonicalAccountJid(key.participantAlt)
-  if (!participantJid || !scope.owner.has(participantJid) || (key.participantAlt != null && (!alternative || !scope.owner.has(alternative)))) return
+  if (!participantJid || (key.participantAlt != null && !alternative)) return
+  let sender: string
+  if (key.fromMe === true) {
+    if (!scope.owner.has(participantJid) || (alternative && !scope.owner.has(alternative))) return
+    sender = ownerJid
+  } else {
+    const person = key.fromMe === false ? personForParticipant(scope.route.people, scope.owner, participantJid) : undefined
+    if (!person || (alternative && !person.jids.includes(alternative))) return
+    sender = person.jids[0]
+  }
   const postedAt = postedMillis(message.messageTimestamp)
   if (postedAt === undefined || postedAt < scope.liveSince || postedAt > now || now - postedAt >= REPLY_WINDOW_MS) return
   const quotedText = plainText(message.message)
@@ -121,7 +134,7 @@ export function observeLiveOwner(
   return {
     eventId,
     command: {
-      inbound: { route: "whatsapp", eventId, roomId: aiGroupJid, threadRootId: "", sender: ownerJid, postedAt, text, implicit: false, replyBy },
+      inbound: { route: "whatsapp", eventId, roomId: aiGroupJid, threadRootId: "", sender, postedAt, text, implicit: false, replyBy },
       parent: Object.freeze({ eventId, groupJid: aiGroupJid, participantJid, postedAt, replyBy, quotedText }),
     },
   }

@@ -3,7 +3,7 @@
  * stand-ins; nothing here reaches the network.
  */
 import { expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_CONNECTION_CONFIG } from "baileys"
@@ -14,6 +14,7 @@ import type { Group } from "../support/fake-whatsapp"
 
 const owner = { pn: "15550001111", lid: "19991110000" }
 const member = { pn: "15550001112", lid: "19991110001" }
+const guest = { pn: "15550100199", lid: "19991110003" }
 const outsider = "19991110002@lid"
 const ai: Group = { id: "12000000001@g.us", subject: "Vibeterm AI", members: [owner] }
 const family: Group = { id: "12000000002@g.us", subject: "Family notes", members: [owner, member] }
@@ -59,9 +60,13 @@ function fakeRelay(directory: string) {
 }
 
 /** A runtime folder and the real tools to use it with. */
-async function emptyBridge() {
+async function emptyBridge(grant = false) {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "wab-"))
-  const whatsapp = await fakeWhatsApp(owner, [member], [ai, family], { revision: NEWEST_REVISION })
+  const other = { pn: "15550100198", lid: "19991110002" }
+  const aiGroup = grant ? { ...ai, subject: "Example AI group", members: [owner, guest, other] } : ai
+  const notes = grant ? { ...family, subject: "Example notes", members: [owner, guest] } : family
+  if (grant) writeFileSync(join(directory, "whatsapp-people.json"), JSON.stringify([{ name: "Alex", phone: guest.pn }]), { mode: 0o600 })
+  const whatsapp = await fakeWhatsApp(owner, grant ? [guest, other] : [member], [aiGroup, notes], { revision: NEWEST_REVISION })
   const relay = fakeRelay(join(directory, "whatsapp-relay"))
   const running = new Set<Bun.Subprocess>()
   const command = (script: string, ...args: string[]): string[] =>
@@ -73,7 +78,7 @@ async function emptyBridge() {
   }
 
   return {
-    whatsapp, relay,
+    whatsapp, relay, aiGroup, other,
     /** What the owner does: type the number into the tool and its code into the phone. Returns once the tool has said this. */
     async link(outcome: string): Promise<number> {
       let screen = ""
@@ -90,7 +95,7 @@ async function emptyBridge() {
       return linking.exited
     },
     async configure() {
-      const setup = track(Bun.spawn(command("whatsapp-configure.ts", "--dir", directory, "--ai-group", ai.subject, "--family-group", family.subject), { env, stderr: "inherit" }))
+      const setup = track(Bun.spawn(command("whatsapp-configure.ts", "--dir", directory, "--ai-group", aiGroup.subject, "--family-group", notes.subject), { env, stderr: "inherit" }))
       return { exit: await setup.exited, output: await new Response(setup.stdout).text() }
     },
     /** What the device sent to a chat, in order. */
@@ -127,6 +132,52 @@ async function linkedBridge(refusal: (login: proto.IClientPayload) => string | u
 }
 
 const text = (message: { extendedTextMessage?: { text?: string | null } | null }): string | null | undefined => message.extendedTextMessage?.text
+
+test("an allowed member alone gets a prompt and one quoted reply, with retries scoped to its readers", async () => {
+  await using bridge = await emptyBridge(true)
+  expect(await bridge.link("Linked and verified")).toBe(0)
+  expect((await bridge.configure()).exit).toBe(0)
+  const { whatsapp, relay, aiGroup, other } = bridge
+  const connector = await bridge.connect()
+  await connector.online()
+
+  const command = "!oc hello"
+  await whatsapp.post(other, aiGroup, { conversation: command }, { id: "UNLISTED" })
+  await whatsapp.post(guest, family, { conversation: command }, { id: "WRONG-GROUP" })
+  await whatsapp.post(guest, aiGroup, { extendedTextMessage: { text: command, contextInfo: { stanzaId: "FIRST", quotedMessage: { conversation: "old" } } } }, { id: "QUOTED" })
+  await whatsapp.post(guest, aiGroup, { extendedTextMessage: { text: command, contextInfo: { isForwarded: true } } }, { id: "FORWARDED" })
+  await whatsapp.post(guest, aiGroup, { conversation: "hello" }, { id: "NO-COMMAND" })
+  await whatsapp.post(guest, aiGroup, { conversation: command }, { id: "MIXED-IDENTITY", withKey: false, attrs: { participant_pn: `${other.pn}@s.whatsapp.net` } })
+  await whatsapp.post(guest, aiGroup, { conversation: command }, { id: "GUEST" })
+  const post = await relay.posts.first(({ eventId }) => eventId === "GUEST", 5_000)
+  expect(post).toMatchObject({ roomId: aiGroup.id, sender: `${guest.pn}@s.whatsapp.net`, text: "hello" })
+  await whatsapp.post(guest, aiGroup, { conversation: command }, { id: "GUEST" })
+  const guestPhone = whatsapp.phoneOf(guest)
+  await guestPhone.loseKeys()
+  await whatsapp.phoneOf(other).loseKeys()
+  relay.answer(post, "hello back")
+  const reply = await guestPhone.read.first(({ message }) => text(message) === "[AI] hello back", 10_000)
+  expect(reply.message.extendedTextMessage?.contextInfo).toMatchObject({ stanzaId: "GUEST", participant: `${guest.lid}@lid`, quotedMessage: { conversation: command } })
+  expect(await relay.settled.first(() => true)).toBe("ack obx_GUEST")
+
+  await whatsapp.post(owner, aiGroup, { conversation: "!oc owner question" }, { id: "OWNER-POST" })
+  const ownerPost = await relay.posts.first(({ eventId }) => eventId === "OWNER-POST")
+  await guestPhone.loseKeys()
+  await whatsapp.phoneOf(other).loseKeys()
+  relay.answer(ownerPost, "owner answer")
+  const ownerReply = await guestPhone.read.first(({ message }) => text(message) === "[AI] owner answer", 10_000)
+  expect(ownerReply.message.extendedTextMessage?.contextInfo).toMatchObject({ stanzaId: "OWNER-POST", participant: `${owner.lid}@lid` })
+  expect(await relay.settled.first((line) => line === "ack obx_OWNER-POST")).toBe("ack obx_OWNER-POST")
+
+  connector.stop()
+  expect(await connector.exited).toBe(0)
+  expect(relay.posts.all.map(({ eventId }) => eventId)).toEqual(["GUEST", "OWNER-POST"])
+  expect(bridge.sent().map(({ id, participant }) => ({ id, participant: participant ?? "group" }))).toEqual([
+    { id: reply.id, participant: "group" }, { id: reply.id, participant: guestPhone.jid },
+    { id: ownerReply.id, participant: "group" }, { id: ownerReply.id, participant: guestPhone.jid },
+  ])
+  expect(connector.status.all.join("\n")).not.toMatch(/Alex|\d{5,}|@/)
+}, 60_000)
 
 test("a link that fails after the phone accepted it says what to do, and the same command works the next time", async () => {
   await using bridge = await emptyBridge()
