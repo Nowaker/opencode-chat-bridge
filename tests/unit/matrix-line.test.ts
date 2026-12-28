@@ -7,6 +7,7 @@ import type { InboundRequest, OutboxResponse, RoomsResponse } from "../../src/re
 
 const BOT = "@bot:example.org"
 const OWNER = "@owner:example.org"
+const MAIN = "!main:example.org"
 const LINE = "!desk:example.org"
 const QUESTIONS = "!questions:example.org"
 
@@ -49,15 +50,15 @@ function setup() {
   const crypto = { decrypted: null as Record<string, unknown> | null, async decryptRoomEvent() {
     if (!crypto.decrypted) throw new Error("no key")
     return { raw: crypto.decrypted }
-  } }
+  }, isRoomEncrypted: async () => false }
   const matrix = {
     crypto,
     syncObserver: null as SyncObserver | null,
     getUserId: async () => BOT,
     getJoinedRoomMembers: async () => [BOT, OWNER],
-    sendMessage: async (roomId: string, content: Record<string, unknown>) => {
-      said.push({ roomId, ...content })
-      return `$said${said.length}`
+    doRequest: async (_method: string, path: string, _query: unknown, content: Record<string, unknown>) => {
+      said.push({ roomId: decodeURIComponent(path.split("/")[5] ?? ""), ...content })
+      return { event_id: `$said${said.length}` }
     },
   }
   const nothing = async () => {}
@@ -70,9 +71,12 @@ function setup() {
     relay: { rooms: relay.rooms, created: nothing, member: nothing, gone: nothing, claim: async () => ({ state: "refused", reason: "" }) },
   })
   const connector = new MatrixConnector()
-  Object.assign(connector, { matrix, relay, roomSync, allowedUsers: new Set([OWNER]), allowedChannels: new Set(["!main:example.org"]), decryptAgainMs: 0, threadIsolation: true })
+  Object.assign(connector, { matrix, relay, roomSync, allowedUsers: new Set([OWNER]), allowedChannels: new Set([MAIN]), decryptAgainMs: 0, retryDelaysMs: [0, 0], threadIsolation: true })
   const call = (method: string, ...args: unknown[]): Promise<void> => Reflect.get(connector, method).call(connector, ...args)
-  return { said, taken, relay, crypto, matrix, roomSync, connector, call }
+  /** An event as a sync brings it: whether it is done. */
+  const arrive = (roomId: string, event: { type: string }): Promise<unknown> =>
+    call("track", roomId, event, () => call(event.type === "m.reaction" ? "handleReaction" : "handleRoomMessage", roomId, event))
+  return { said, taken, relay, crypto, matrix, roomSync, connector, call, arrive }
 }
 
 let events = 0
@@ -122,17 +126,68 @@ describe("what the owner writes in a line", () => {
   })
 
   test("a message the relay refuses says so in its thread, or as a Reply to what an edit edits", async () => {
-    const { said, relay, roomSync, call } = setup()
+    const { said, relay, roomSync, arrive } = setup()
     await roomSync.sync()
     relay.refusal = new RelayError("relay /v1/inbound: HTTP 400", 400)
     const threaded = text("in a thread", { "m.relates_to": { rel_type: "m.thread", event_id: "$root" } })
-    await call("handleRoomMessage", LINE, threaded)
-    await call("handleRoomMessage", LINE, text("* x", { "m.new_content": { body: "x" }, "m.relates_to": { rel_type: "m.replace", event_id: "$first" } }))
+    await arrive(LINE, threaded)
+    await arrive(LINE, text("* x", { "m.new_content": { body: "x" }, "m.relates_to": { rel_type: "m.replace", event_id: "$first" } }))
     expect(said).toMatchObject([
       { msgtype: "m.text", "m.relates_to": { rel_type: "m.thread", event_id: "$root", "m.in_reply_to": { event_id: threaded.event_id } } },
       { msgtype: "m.text", "m.relates_to": { "m.in_reply_to": { event_id: "$first" } } },
     ])
-    expect(said[0]?.body).toContain("The relay did not take this message")
+    expect(said[0]?.body).toContain("nothing of it was passed on: relay /v1/inbound: HTTP 400")
+  })
+})
+
+describe("what the relay does not take", () => {
+  const away = new RelayError("relay /v1/inbound: refused")
+  const thumb = { type: "m.reaction", event_id: "$thumb", sender: OWNER, origin_server_ts: Date.now(), content: { "m.relates_to": { rel_type: "m.annotation", event_id: "$post", key: "👍" } } }
+
+  test("goes to it as soon as it is there again, and the room hears once that it waits", async () => {
+    const { said, taken, relay, arrive } = setup()
+    relay.refusal = away
+    const take = relay.inbound
+    let tries = 0
+    relay.inbound = async (request) => {
+      if (++tries === 6) relay.refusal = undefined
+      return await take(request)
+    }
+    const message = text("!oc hello")
+    await Promise.all([arrive(MAIN, message), arrive(MAIN, text("!oc and this"))])
+    expect(taken.map((request) => request.text)).toEqual(["hello", "and this"])
+    expect(said).toMatchObject([{ roomId: MAIN, msgtype: "m.notice", "m.relates_to": { rel_type: "m.thread", event_id: message.event_id } }])
+    expect(said[0]?.body).toContain("there is no need to write it again")
+  })
+
+  test("is passed over after a few errors, and the room hears that nobody knows what became of it", async () => {
+    const { said, taken, relay, arrive } = setup()
+    relay.refusal = new RelayError("relay /v1/inbound: HTTP 500 internal error", 500)
+    const passedOver = arrive(MAIN, text("!oc hello"))
+    const next = arrive(MAIN, text("!oc and this"))
+    expect(await passedOver).toBe(true)
+    relay.refusal = undefined
+    await next
+    expect(taken.map((request) => request.text)).toEqual(["and this"])
+    expect(said).toHaveLength(1)
+    expect(said[0]?.body).toContain("I can't tell whether this was passed on")
+  })
+
+  test("is answered under the post when it is a reaction, since no thread can begin at one", async () => {
+    const { said, relay, arrive } = setup()
+    relay.refusal = new RelayError("relay /v1/inbound: HTTP 413", 413)
+    await arrive(MAIN, thumb)
+    expect(said).toMatchObject([{ msgtype: "m.notice", "m.relates_to": { "m.in_reply_to": { event_id: "$post" } } }])
+  })
+
+  test("is left for the next start when the connector stops, with what came after it, and nobody is told anything", async () => {
+    const { said, taken, relay, connector, arrive } = setup()
+    for (const refusal of [away, new RelayError("relay /v1/inbound: HTTP 400", 400)]) {
+      relay.refusal = refusal
+      Reflect.get(connector, "ending").abort()
+      expect(await Promise.all([arrive(MAIN, text("!oc hello")), arrive(MAIN, text("!oc and this"))])).toEqual([false, false])
+    }
+    expect({ said, taken }).toEqual({ said: [], taken: [] })
   })
 })
 
@@ -167,7 +222,9 @@ describe("a message in a line that cannot be decrypted", () => {
     const event = sealed()
     crypto.decrypted = { ...event, type: "m.room.message", content: { msgtype: "m.text", body: "hello" } }
     await call("handleUndecryptable", LINE, event)
-    expect(taken).toMatchObject([{ text: "hello", eventId: event.event_id }])
+    crypto.decrypted = { ...event, event_id: "$thumb", type: "m.reaction", content: { "m.relates_to": { rel_type: "m.annotation", event_id: "$post", key: "👍" } } }
+    await call("handleUndecryptable", LINE, sealed())
+    expect(taken).toMatchObject([{ text: "hello", eventId: event.event_id }, { text: "👍", reaction: true, replyToEventId: "$post" }])
     expect(said).toEqual([])
   })
 
@@ -231,7 +288,7 @@ describe("what the relay hears of typing and syncs", () => {
     const steps: string[] = []
     const watermark = { stream: "run-a", seq: 4 }
     const typingForwarder = { fence: () => ({ watermark, passed: async () => { steps.push("typing") } }) }
-    Object.assign(connector, { typingForwarder, inboundDelaysMs: [0, 0] })
+    Object.assign(connector, { typingForwarder })
     const failures = [new RelayError("relay /v1/inbound: refused"), new RelayError("relay /v1/inbound: HTTP 503", 503)]
     const take = relay.inbound
     relay.inbound = async (request) => {

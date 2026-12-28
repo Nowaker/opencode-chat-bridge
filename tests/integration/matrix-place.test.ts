@@ -52,9 +52,12 @@ function setup() {
     syncs: new Map<string, object>(),
     older: (_query: URLSearchParams): Response => Response.json({ chunk: [] }),
     inbound: async (_eventId: string): Promise<Response> => Response.json({ state: "accepted", relayId: "rly_1" }),
-    members: (): object => ({ joined: { [BOT]: {}, [OWNER]: {} } }),
+    members: (): Response => Response.json({ joined: { [BOT]: {}, [OWNER]: {} } }),
     /** What the relay wants posted, once. */
     outbox: [] as OutboxItem[],
+    /** The rooms the bot shows as typing in, once. */
+    typing: [] as string[],
+    typingEnds: async (): Promise<Response> => Response.json({}),
     send: async (): Promise<Response> => Response.json({ event_id: "$posted" }),
     acknowledged: [] as string[],
     /** The position each sync started from, "" for the very first. */
@@ -72,7 +75,7 @@ function setup() {
       const path = decodeURIComponent(url.pathname)
       if (path.endsWith("/account/whoami")) return Response.json({ user_id: BOT, device_id: "DEVICE" })
       if (path.endsWith("/joined_rooms")) return Response.json({ joined_rooms: [ROOM] })
-      if (path.endsWith("/joined_members")) return Response.json(world.members())
+      if (path.endsWith("/joined_members")) return world.members()
       if (path.endsWith("/keys/upload")) return Response.json({ one_time_key_counts: { signed_curve25519: 50 } })
       if (path.endsWith("/state/m.room.encryption/")) return Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 })
       if (path.endsWith("/messages")) return world.older(url.searchParams)
@@ -80,6 +83,7 @@ function setup() {
         world.posted.add(await request.json() as { body?: string })
         return await world.send()
       }
+      if (path.endsWith(`/typing/${BOT}`)) return (await request.json() as { typing: boolean }).typing ? Response.json({}) : await world.typingEnds()
       if (!path.endsWith("/sync")) return Response.json({})
       const since = url.searchParams.get("since") ?? ""
       world.synced.add(since)
@@ -95,7 +99,7 @@ function setup() {
       server.timeout(request, 0)
       const { pathname } = new URL(request.url)
       if (pathname === "/v1/rooms") return Response.json({ owners: [OWNER], space: null, spaceChildren: [], wanted: [], named: false, rooms: [] })
-      if (pathname === "/v1/outbox") return world.outbox.length ? Response.json({ items: world.outbox.splice(0), typingRooms: [] }) : await idle()
+      if (pathname === "/v1/outbox") return world.outbox.length + world.typing.length ? Response.json({ items: world.outbox.splice(0), typingRooms: world.typing.splice(0) }) : await idle()
       if (pathname === "/v1/outbox/ack") world.acknowledged.push((await request.json() as { outboxId: string }).outboxId)
       if (pathname !== "/v1/inbound") return Response.json({})
       const { eventId } = await request.json() as { eventId: string }
@@ -163,6 +167,44 @@ test("a stop waits for the message in hand, and the next start goes on behind it
   expect(world.taken.all).toEqual(["$hello"])
 }, 60_000)
 
+test("a stop has one limit, whatever does not answer, and keeps what was done by then", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  world.syncs.set("s1", sync("s2", { events: [message("hello")] }))
+  world.typing.push(ROOM)
+  world.typingEnds = () => new Promise(() => {})
+  const answer = Promise.withResolvers<Response>()
+  world.inbound = () => answer.promise
+  const first = start()
+  await world.taken.until("the message", (all) => all.length === 1)
+  await world.synced.until("the sync after it", (all) => all.includes("s2"))
+  first.connector.kill("SIGTERM")
+  await first.says("Stopping...")
+  const stopping = performance.now()
+  answer.resolve(Response.json({ state: "accepted", relayId: "rly_1" }))
+  expect(await first.connector.exited).toBe(0)
+  expect(performance.now() - stopping).toBeLessThan(15_000)
+
+  const before = world.synced.all.length
+  start()
+  await world.synced.until("the next start's sync", (all) => all.length > before)
+  expect(world.synced.all.at(-1)).toBe("s2")
+}, 60_000)
+
+test("a homeserver that is away while a message is handled costs it nothing but time", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  world.syncs.set("s1", sync("s2", { events: [message("hello")] }))
+  const members = world.members
+  world.members = () => {
+    world.members = members
+    return new Response("<html>bad gateway</html>", { status: 502 })
+  }
+  start()
+  await world.taken.until("the message", (all) => all.length === 1)
+  expect(world.posted.all).toEqual([])
+}, 60_000)
+
 test("a message the relay cannot take yet is left to the next start with those behind it, and nobody is told that it is lost", async () => {
   const { world, start } = setup()
   world.syncs.set("", sync("s1"))
@@ -218,7 +260,7 @@ test("a room's messages reach the relay in the order they were written, and anot
   expect(world.taken.all.filter((id) => id !== "$elsewhere")).toEqual(["$do it", "$do it", "$no, don't", "$later"])
 }, 60_000)
 
-test("an event whose handling fails is passed over: the connector lives on, and no start trips over it again", async () => {
+test("an event whose handling fails is passed over: the room hears of it, and no start trips over it again", async () => {
   const { world, start } = setup()
   world.syncs.set("", sync("s1"))
   world.syncs.set("s1", sync("s2", { events: [message("odd")] }))
@@ -226,10 +268,11 @@ test("an event whose handling fails is passed over: the connector lives on, and 
   world.members = () => {
     world.members = members
     world.syncs.set("s2", sync("s3", { events: [message("next")] }))
-    return {}
+    return Response.json({ errcode: "M_FORBIDDEN", error: "not in the room" }, { status: 403 })
   }
   const first = start()
   await first.says("[RELAY] accepted rly_1")
+  expect(world.posted.all.map((post) => post.body)).toEqual([expect.stringContaining("nothing of it was passed on: HTTP 403 M_FORBIDDEN")])
   first.connector.kill("SIGTERM")
   expect(await first.connector.exited).toBe(0)
   const before = world.synced.all.length

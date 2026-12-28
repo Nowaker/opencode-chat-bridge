@@ -32,6 +32,22 @@ function codeOf(error: unknown): string | undefined {
   return typeof code === "string" && NETWORK_CODES.has(code) ? code : undefined
 }
 
+/**
+ * What a failure says about making the same request again.
+ *
+ * - `away`: whoever was asked is not there right now, or wants to be asked later
+ * - `refused`: the answer would be the same again
+ * - `failed`: anything else, such as a server error that this very request may cause
+ */
+export type FailureKind = "away" | "refused" | "failed"
+
+export function failureKind(error: unknown): FailureKind {
+  const status = statusOf(error)
+  if (status === 429 || (status !== undefined && status > 501 && status < 505)) return "away"
+  if (status !== undefined) return status < 500 ? "refused" : "failed"
+  return error instanceof RelayError || codeOf(error) !== undefined ? "away" : "failed"
+}
+
 const oneLine = (text: string): string => text.replace(/\s*[\r\n]+\s*/g, " ")
 
 /** What may be said of a failed request, in one line; undefined for any other error, and for what is none. */

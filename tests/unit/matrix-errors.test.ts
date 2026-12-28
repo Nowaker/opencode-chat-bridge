@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { LogLevel, LogService, MatrixClient, MemoryStorageProvider, RustSdkCryptoStorageProvider } from "matrix-bot-sdk"
-import { errorSummary, forLog, sdkLogger, statusOf } from "../../connectors/matrix-errors"
+import { errorSummary, failureKind, forLog, sdkLogger, statusOf } from "../../connectors/matrix-errors"
 import { MatrixConnector } from "../../connectors/matrix"
 import { RelayError } from "../../src/relay/client"
 
@@ -93,6 +93,20 @@ describe("a failed request", () => {
       const error = new RelayError("relay /v1/inbound: invalid\n  inbound", status)
       expect([errorSummary(error), forLog(error)]).toEqual(["relay /v1/inbound: invalid inbound", "relay /v1/inbound: invalid inbound"])
     }
+  })
+
+  test("says whether to ask again", async () => {
+    const gone = homeserver(badGateway)
+    const { origin } = gone.url
+    await gone.stop(true)
+    const nobodyThere = await new MatrixClient(origin, LOGIN).doRequest("GET", "/").catch((error: unknown) => error)
+    const answered = (status: number) => thrownFor(() => Response.json({ errcode: "M_UNKNOWN", error: "no" }, { status }))
+    const away = [nobodyThere, await thrownFor(badGateway), await answered(503), await answered(429), new RelayError("relay /v1/inbound: refused"), new RelayError("relay /v1/inbound: HTTP 503", 503)]
+    expect(away.map(failureKind)).toEqual(away.map(() => "away"))
+    const failed = [await answered(500), new RelayError("relay /v1/inbound: HTTP 500", 500), new TypeError("odd"), Object.assign(new Error("bad certificate"), { code: "ERR_TLS_CERT_ALTNAME_INVALID" })]
+    expect(failed.map(failureKind)).toEqual(failed.map(() => "failed"))
+    const refused = [await thrownFor(forbidden), await answered(404), new RelayError("relay /v1/inbound: HTTP 413", 413)]
+    expect(refused.map(failureKind)).toEqual(refused.map(() => "refused"))
   })
 
   test("never puts the bot's login into the connector's log", async () => {
