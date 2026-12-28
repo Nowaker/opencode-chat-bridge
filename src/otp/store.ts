@@ -15,7 +15,7 @@ import { closeSync, constants, existsSync, openSync } from "fs"
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS codes_stop (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+    source TEXT PRIMARY KEY,
     since INTEGER NOT NULL,
     by TEXT
   )`,

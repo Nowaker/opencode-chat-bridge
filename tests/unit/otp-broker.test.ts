@@ -7,7 +7,7 @@ import { join } from "path"
 import { apiCall, parseReceiptList, startApiServer } from "../../src/otp/api"
 import { Broker, type Profile, type Receipt } from "../../src/otp/broker"
 import { runCli } from "../../src/otp/cli"
-import { codesSwitch, type CodesStatus } from "../../src/otp/codes-switch"
+import { codesSwitch, type CodesStatus, type SwitchResult } from "../../src/otp/codes-switch"
 import { isRecord } from "../../src/otp/guards"
 import { parseSignatureHeader, signatureHeader, signatureMatches } from "../../src/otp/signature"
 import { openStore } from "../../src/otp/store"
@@ -344,7 +344,7 @@ console.log(JSON.stringify(await codesSwitch(${JSON.stringify(script)})()))`], {
     })
   }
 
-  test("the periodic check wakes a waiting claim and stop survives until a newer on", async () => {
+  test("the periodic check wakes a waiting claim and stop survives a restart and an unreadable switch until a later on", async () => {
     const f = switchFixture()
     const id = await f.h.request(SESSION_A, "--service", "synthetic", "--sender", SENDER_A)
     const reachedWait = Promise.withResolvers<void>()
@@ -364,13 +364,46 @@ console.log(JSON.stringify(await codesSwitch(${JSON.stringify(script)})()))`], {
     }
     expect((await f.h.cli(null, "status")).out[0]).toMatch(/^stopped since=\S+ by=-$/)
     expect(parseJson((await f.h.cli(null, "status", "--json")).out[0])).toEqual([expect.objectContaining({ state: "cancelled", closeReason: "codes_stopped" })])
-    for (const stale of [T0 - 2 * SECOND, null]) {
-      f.state("on", stale)
-      expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(7)
-    }
-    f.state("on", T0)
+    f.state("on", T0 - 2 * SECOND)
     expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
     expect((await f.h.cli(SESSION_A, "claim", id)).code).toBe(4)
+  })
+
+  test("a late repeat of a cleared stop stops codes only until the service recognizes it", async () => {
+    const f = switchFixture()
+    const id = crypto.randomUUID()
+    f.state("stopping", T0)
+    expect((await f.phone("stop", { id })).status).toBe(200)
+    f.state("on", T0 + MINUTE)
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
+
+    f.h.clock += 10 * MINUTE
+    f.state("stopping", f.h.clock)
+    expect((await f.phone("stop", { id })).status).toBe(200)
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(7)
+    f.state("on", T0 + MINUTE)
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
+  })
+
+  test("an on that was read before the stop does not end it", async () => {
+    const answers: ((state: CodesStatus["state"]) => void)[] = []
+    const h = new Harness(scratch(), {}, () => {
+      const { promise, resolve } = Promise.withResolvers<SwitchResult>()
+      answers.push((state) => resolve({ status: { state, since: null, by: null, alreadyOut: null, unconfirmed: [] }, reason: null }))
+      return promise
+    })
+    const early = h.broker.refreshCodes()
+    const stop = h.broker.refreshCodes()
+    answers[1]("off")
+    await stop
+    answers[0]("on")
+    await early
+    expect(h.broker.codesStopped()).not.toBeNull()
+
+    const later = h.broker.refreshCodes()
+    answers[2]("on")
+    await later
+    expect(h.broker.codesStopped()).toBeNull()
   })
 
   for (const route of ["state", "stop"] as const) {
@@ -419,6 +452,51 @@ console.log(JSON.stringify(await codesSwitch(${JSON.stringify(script)})()))`], {
       expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(7)
     })
   }
+
+  test("a phone stop whose command failed ends when the switch answers it, and a failed repeat then adds nothing", async () => {
+    const f = switchFixture()
+    const id = crypto.randomUUID()
+    const failure = { error: "Synthetic failure" }
+    f.answer(failure, 1)
+    expect((await f.phone("stop", { id })).json).toEqual({ error: "Texted codes are stopped, but other login codes may still be on: Synthetic failure." })
+
+    // The switch never heard of the stop, so its unchanged "on" says nothing about it, not even as the answer to another one.
+    f.state("on", T0 - SECOND)
+    f.h.restart()
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(7)
+    expect((await f.phone("stop")).status).toBe(200)
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(7)
+
+    expect((await f.phone("stop", { id })).json).toMatchObject({ state: "on" })
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
+    f.answer(failure, 1)
+    const repeat = await f.phone("stop", { id })
+    expect(repeat.status).toBe(503)
+    expect(repeat.json).toEqual({ error: "Login codes may still be on: Synthetic failure." })
+    expect(f.h.broker.codesStopped()).toBeNull()
+  })
+
+  test("a phone stop whose command failed ends when codes are turned on after it", async () => {
+    const f = switchFixture()
+    f.answer({}, 1)
+    expect((await f.phone("stop")).status).toBe(503)
+    f.state("on", T0 + SECOND)
+    expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(0)
+  })
+
+  test("the switch takes over a failed phone stop once it answers that stop, and no other stop does", async () => {
+    const f = switchFixture()
+    const id = crypto.randomUUID()
+    f.answer({}, 1)
+    expect((await f.phone("stop", { id })).status).toBe(503)
+    f.h.clock += SECOND
+    for (const answersIt of [false, true]) {
+      f.state("stopping", answersIt ? T0 - SECOND : f.h.clock)
+      expect((await f.phone(answersIt ? "stop" : "state", { id })).status).toBe(200)
+      f.state("on", T0 - MINUTE)
+      expect((await f.h.cli(SESSION_A, ...requestArgs)).code).toBe(answersIt ? 0 : 7)
+    }
+  })
 })
 
 describe("webhook signature", () => {

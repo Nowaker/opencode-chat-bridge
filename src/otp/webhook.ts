@@ -72,7 +72,8 @@ export function webhookHandler(broker: Broker, key: string, now: () => number = 
         if (!result) return json({ error: "not found" }, 404)
         if (stopId && result.status.state === "unknown") {
           const reason = (result.detail ?? result.reason ?? "unknown failure").replace(/[.!?]+$/, "")
-          return json({ error: `Texted codes are stopped, but other login codes may still be on: ${reason}.` }, 503)
+          const codes = broker.codesStopped() ? "Texted codes are stopped, but other login codes" : "Login codes"
+          return json({ error: `${codes} may still be on: ${reason}.` }, 503)
         }
         return json(result.status, 200)
       } catch {

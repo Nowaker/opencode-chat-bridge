@@ -165,6 +165,9 @@ interface Decision {
   links: { requestId: string; role: "eligible" | "stale"; notBefore: number }[]
 }
 
+/** `codes_stop.source` of the stop the switch reports. Any other source is the ID of a phone's stop whose command failed. */
+const SWITCH = "switch"
+
 const SESSION = /^ses_[A-Za-z0-9]{1,64}$/
 const SERVICE = /^[a-z0-9][a-z0-9_.-]{0,63}$/
 const PACKAGE = /^[A-Za-z0-9_.]{1,200}$/
@@ -229,6 +232,11 @@ export class Broker {
   private stopped = false
   private checkingCodes = false
   private unreadableCodes = false
+  /** How many readings of the switch have begun, and how many had when it last said stopped. One of those may still come back "on". */
+  private readings = 0
+  private readingsBeforeStop = 0
+  /** The last phone's stop the switch has answered. */
+  private answeredStop: string | undefined
   readonly codesSwitch?: (stopId?: string) => Promise<SwitchResult>
   private readonly log: (line: string) => void
 
@@ -244,7 +252,7 @@ export class Broker {
 
   codesStopped(): { since: number; by: string | null } | null {
     if (!this.codesSwitch) return null
-    return this.db.query<{ since: number; by: string | null }, []>("SELECT since, by FROM codes_stop WHERE id = 1").get()
+    return this.db.query<{ since: number; by: string | null }, []>("SELECT since, by FROM codes_stop ORDER BY since LIMIT 1").get()
   }
 
   private requireCodes(): void {
@@ -254,22 +262,42 @@ export class Broker {
     throw new BrokerError(`Login codes have been stopped${by} since ${new Date(stop.since).toISOString()}; only the owner can turn them on again, so do not look for another way to get a code.`, "stopped")
   }
 
-  applyCodesStatus(status: CodesStatus): void {
-    if (status.state === "unknown") return
-    const previous = this.codesStopped()
+  /**
+   * Takes over what one reading of the switch said. `stopId` is the phone's stop it answers, if any.
+   *
+   * A stop the switch reports ends with any "on" from a reading begun after it, even if codes were turned on before that
+   * stop: when a stop the service has cleared is repeated late, the switch calls it a new one until the service
+   * recognizes it.
+   *
+   * A phone's stop whose command failed is different, because the switch may never have heard of it and simply be on. It
+   * ends when the switch answers that stop, or when codes were turned on after it.
+   */
+  private applyCodesStatus(status: CodesStatus, reading: number, stopId?: string): void {
     const now = this.now()
-    const since = status.since === null ? null : Date.parse(status.since)
-    if (status.state === "on") {
-      if (previous && since !== null && since > previous.since) {
-        this.db.run("DELETE FROM codes_stop WHERE id = 1")
-        this.log("[OTP] login codes on again")
-      }
+    if (status.state === "unknown") {
+      if (stopId && stopId !== this.answeredStop) this.stopCodes(stopId, now, "SMS Forward")
       return
     }
-    const start = Math.min(since ?? now, now)
-    if (previous && previous.since >= start) return
+    const on = status.state === "on"
+    const since = status.since === null ? null : Date.parse(status.since)
+    if (stopId) this.answeredStop = stopId
+    if (!on) {
+      this.readingsBeforeStop = this.readings
+      this.stopCodes(SWITCH, Math.min(since ?? now, now), status.by)
+    }
+    const ended = this.db.query<{ source: string; since: number }, []>("SELECT source, since FROM codes_stop").all().filter((stop) =>
+      stop.source === stopId
+      || (on && ((since !== null && since > stop.since) || (stop.source === SWITCH && reading > this.readingsBeforeStop))))
+    for (const { source } of ended) this.db.run("DELETE FROM codes_stop WHERE source = ?", [source])
+    if (ended.length > 0 && !this.codesStopped()) this.log("[OTP] login codes on again")
+  }
+
+  private stopCodes(source: string, since: number, by: string | null): void {
+    const known = this.db.query<{ since: number }, [string]>("SELECT since FROM codes_stop WHERE source = ?").get(source)
+    if (known && known.since >= since) return
+    const now = this.now()
     const { requests, codes } = this.db.transaction(() => {
-      this.db.run("INSERT OR REPLACE INTO codes_stop (id, since, by) VALUES (1, ?, ?)", [start, status.by])
+      this.db.run("INSERT OR REPLACE INTO codes_stop (source, since, by) VALUES (?, ?, ?)", [source, since, by])
       const requests = this.db.run(`UPDATE requests SET state = 'cancelled', closed_at = ?, close_reason = 'codes_stopped',
         hints = NULL, lease_keys = '[]' WHERE state = 'open'`, [now]).changes
       const codes = this.db.run("UPDATE events SET code = NULL WHERE code IS NOT NULL").changes
@@ -282,14 +310,11 @@ export class Broker {
 
   async refreshCodes(stopId?: string): Promise<SwitchResult | undefined> {
     if (!this.codesSwitch) return
+    const reading = ++this.readings
     const result = await this.codesSwitch(stopId)
     if (result.reason && !this.unreadableCodes) this.log(`[OTP] login codes switch unreadable: ${result.reason}`)
     this.unreadableCodes = result.status.state === "unknown"
-    if (stopId && this.unreadableCodes) {
-      this.applyCodesStatus({ state: "off", since: null, by: "SMS Forward", alreadyOut: null, unconfirmed: [] })
-    } else {
-      this.applyCodesStatus(result.status)
-    }
+    this.applyCodesStatus(result.status, reading, stopId)
     if (stopId) this.log(`[OTP] phone stop id=${stopId} outcome=${result.status.state}`)
     return result
   }
