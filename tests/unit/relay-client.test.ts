@@ -41,11 +41,11 @@ describe("the relay's answers", () => {
     }
   })
 
-  test("one that cannot be read says nothing about what became of it", async () => {
+  test("one that cannot be read says nothing about what became of it, and another try may be answered better", async () => {
     for (const answer of [{}, { state: "fine" }, [], "ok"]) {
       for (const asked of [relay(answer).inbound(message), relay(answer).voice(note, new Uint8Array([1]))]) {
         const error = await asked.catch((error: unknown) => error)
-        expect(error).toMatchObject({ status: 200, mayHaveArrived: true })
+        expect(error).toMatchObject({ status: 200, mayHaveArrived: true, retryable: true })
         expect(failureKind(error)).toBe("failed")
       }
     }

@@ -36,7 +36,7 @@ export class RelayError extends Error {
 
   /** A 4xx will be refused again; anything else may succeed on a retry. */
   get retryable(): boolean {
-    return this.status === undefined || this.status >= 500
+    return this.status === undefined || this.status < 400 || this.status >= 500
   }
 }
 
