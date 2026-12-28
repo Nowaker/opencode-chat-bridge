@@ -17,7 +17,10 @@ import type {
   VoiceRequest,
 } from "./types"
 
-/** `status` is absent when the relay was not reached at all. */
+/** What the relay answers, with HTTP 200, to anything it is given while it ends. It took nothing; the one that starts next will. */
+const STOPPING = "relay is stopping"
+
+/** `status` is absent when the relay was not reached at all, or was about to end. */
 export class RelayError extends Error {
   constructor(message: string, readonly status?: number) {
     super(message)
@@ -49,10 +52,11 @@ export class RelayClient {
     } catch (error) {
       throw new RelayError(`relay ${path}: ${error instanceof Error ? error.message : String(error)}`)
     }
-    const payload = (await response.json().catch(() => null)) as T & { error?: string }
+    const payload = (await response.json().catch(() => null)) as T & { error?: string; state?: string; reason?: string }
     if (!response.ok) {
       throw new RelayError(`relay ${path}: HTTP ${response.status}${payload?.error ? ` ${payload.error}` : ""}`, response.status)
     }
+    if (payload?.state === "rejected" && payload.reason === STOPPING) throw new RelayError(`relay ${path}: ${STOPPING}`)
     return payload
   }
 
