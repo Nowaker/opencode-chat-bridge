@@ -135,6 +135,14 @@ describe("a gap", () => {
   })
 })
 
+test("a sync's answer that names no new place is none, and the same one is asked for again", async () => {
+  const { client, asked } = setup({}, null, { next_batch: "" }, { next_batch: "s2" })
+  const doSync = async () => await Reflect.get(client, "doSync").call(client, "s1").catch((error: unknown) => error)
+  for (let i = 0; i < 3; i++) expect(await doSync()).toBeInstanceOf(Error)
+  expect(await doSync()).toEqual({ next_batch: "s2" })
+  expect(asked).toEqual(["s1", "s1", "s1", "s1"])
+})
+
 describe("a sync the library cannot process", () => {
   /** One round of the library's loop: it goes on behind a sync however that ended. */
   async function round(client: CatchingUpClient, token: string): Promise<{ next: string; stored: boolean }> {

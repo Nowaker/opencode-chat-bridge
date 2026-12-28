@@ -134,10 +134,13 @@ export class CatchingUpClient extends TypingAwareClient {
   private position = ""
   private failures = 0
 
-  protected override doSync(token: string): Promise<unknown> {
+  protected override async doSync(token: string): Promise<unknown> {
     // The library goes on behind a sync it could not process.
     if (this.failures === 0) this.position = token
-    return super.doSync(this.position)
+    const raw = await super.doSync(this.position)
+    // It would also go on from nowhere, and that would be stored.
+    if (!isRecord(raw) || typeof raw.next_batch !== "string" || !raw.next_batch) throw new Error("a sync was answered without a new place")
+    return raw
   }
 
   protected override async processSync(
