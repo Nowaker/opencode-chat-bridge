@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { OutboxItem } from "../../src/relay/types"
@@ -35,8 +35,8 @@ class Seen<T> {
 }
 
 let events = 0
-function message(body: string) {
-  return { type: "m.room.message", event_id: `$${body}`, sender: OWNER, origin_server_ts: Date.now() + ++events, content: { msgtype: "m.text", body: `!oc ${body}` } }
+function message(body: string, hoursAgo = 0) {
+  return { type: "m.room.message", event_id: `$${body}`, sender: OWNER, origin_server_ts: Date.now() - hoursAgo * 3_600_000 + ++events, content: { msgtype: "m.text", body: `!oc ${body}` } }
 }
 
 function sync(next: string, timeline?: object) {
@@ -109,6 +109,11 @@ function setup() {
   })
   cleanup.push(() => relay.stop(true))
 
+  /** The file of a connector that ended at this position, as matrix-bot-sdk writes it. */
+  const endedAt = (syncToken: string) => {
+    mkdirSync(join(box, "store"))
+    writeFileSync(join(box, "store/bot-state.json"), JSON.stringify({ syncToken, filter: null, appserviceUsers: {}, appserviceTransactions: {}, kvStore: {} }, null, 2))
+  }
   const start = () => {
     const connector = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../../connectors/matrix.ts")], {
       cwd: box,
@@ -125,7 +130,7 @@ function setup() {
     const says = (text: string) => said.until(text, (all) => all.join("").includes(text))
     return { connector, says, output: () => said.all.join("") }
   }
-  return { world, start }
+  return { world, endedAt, start }
 }
 
 test("a message still on its way when the connector dies is handed over by the next one", async () => {
@@ -263,6 +268,26 @@ test("while a room's gap is being read the other rooms go on, and what cannot be
   start()
   await world.synced.until("the next start's sync", (all) => all.length > before)
   expect(world.synced.all.at(-1)).toBe("s2")
+}, 60_000)
+
+test("a gap's old messages are not passed on, and the room hears of them in one line", async () => {
+  const { world, endedAt, start } = setup()
+  endedAt("s1")
+  world.syncs.set("s1", sync("s2", { limited: true, prev_batch: "p", events: [message("yesterday", 25), message("today")] }))
+  world.older = async () => Response.json({ chunk: [message("two days ago", 48), message("three days ago", 72)] })
+  start()
+  await world.posted.until("the line", (all) => all.length === 1)
+  expect(world.taken.all).toEqual(["$today"])
+  expect(world.posted.all[0]?.body).toContain("⚠ 3 messages, written ")
+}, 60_000)
+
+test("a start without a place carries out nothing that was written before it", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1", { limited: true, prev_batch: "p", events: [message("last week", 200), message("an hour ago", 1), message("now")] }))
+  start()
+  await world.posted.until("the line", (all) => all.length === 1)
+  expect(world.taken.all).toEqual(["$now"])
+  expect(world.posted.all[0]?.body).toContain("⚠ 1 message, written ")
 }, 60_000)
 
 test("a room's messages reach the relay in the order they were written, and another room waits for none of them", async () => {

@@ -131,8 +131,10 @@ import { hierarchyNext, RoomSync, spaceChildren, type MatrixRoomsPort } from "./
 const RELAY_SOCKET = process.env.RELAY_SOCKET || ""
 /** The pauses before a request is made again; the last one repeats while the relay or the homeserver is away. */
 const RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000, 60_000]
-/** For how long after it was sent a message is tried. */
-const MESSAGE_LIFETIME_MS = 24 * 60 * 60_000
+/** For how long after it was written a message is passed on, and tried to be. */
+const MESSAGE_LIFETIME_MS = config.matrix.maxMessageAgeHours * 60 * 60_000
+/** On a start without a place, how long before it a message may have been written to count as new. */
+const FIRST_START_SLACK_MS = 60_000
 /** For how long a room's messages wait for older ones that the homeserver does not give. */
 const GAP_LIFETIME_MS = 15 * 60_000
 const RELAY_OUTBOX_WAIT_MS = 8_000
@@ -146,8 +148,6 @@ const TYPING_REFRESH_MS = 20_000
 const ROOM_SYNC_MS = 30_000
 /** How long a stop takes at most, whatever is in hand. launchd kills a service 20 s after it told it to stop. */
 const STOP_WAIT_MS = 10_000
-/** An older message this device cannot decrypt came before its keys, and was dealt with by the device it replaced. */
-const UNDECRYPTABLE_MAX_AGE_MS = 60 * 60_000
 /** What a line's session cannot be given, by message type. */
 const LINE_ATTACHMENTS: Record<string, string> = {
   "m.image": "Pictures", "m.video": "Videos", "m.file": "Files", "m.location": "Locations",
@@ -179,6 +179,16 @@ function sentEventId(response: { event_id?: unknown } | null | undefined): strin
   return eventId
 }
 
+/** What the owner reads about messages and reactions that came too late to be passed on. */
+function leftOutText(events: readonly any[]): string {
+  const reactions = events.filter((event) => event.type === "m.reaction").length
+  const count = [[events.length - reactions, "message"], [reactions, "reaction"]] as const
+  const what = count.filter(([many]) => many > 0).map(([many, name]) => `${many} ${name}${many === 1 ? "" : "s"}`).join(" and ")
+  const times = events.map(sentAt)
+  const [first, last] = [localTime(Math.min(...times)), localTime(Math.max(...times))]
+  return `⚠ ${what}, written ${first}${last === first ? "" : ` to ${last}`}, reached me too late and ${events.length === 1 ? "was" : "were"} not passed on. Please write again only what is still open.`
+}
+
 /** A time as the owner reads it, such as "Dec 28, 5:31 AM". */
 function localTime(ms: number): string {
   return new Intl.DateTimeFormat("en-US", { timeZone: config.responseTimeZone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
@@ -205,6 +215,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private readonly underway = new Map<object, { sentMs: number; done: Promise<boolean>; typing?: TypingFence }>()
   /** Relay mode: the last of them in each room, which the next one there waits for. */
   private readonly lastInRoom = new Map<string, Promise<boolean>>()
+  /** On a start without a place, what was written before this is not passed on. */
+  private firstStartMs = 0
+  /** What came too late to be passed on, by room, until the room hears of it. */
+  private readonly leftOut = new Map<string, any[]>()
+  /** The lines about it that are not posted yet; `false` for one left for the next start. */
+  private readonly leftOutLines = new Set<Promise<boolean>>()
   /** The relay's posts being sent right now. */
   private posting: Promise<void> = Promise.resolve()
   private retryDelaysMs = RETRY_DELAYS_MS
@@ -276,6 +292,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const cryptoStorage = new RustSdkCryptoStorageProvider(CRYPTO_STORAGE_PATH)
     if (this.relay) {
       const place = new SettledPlace(STATE_STORAGE_PATH, () => this.handledSoFar())
+      if (!place.getSyncToken()) this.firstStartMs = Date.now() - FIRST_START_SLACK_MS
       this.syncs = new CatchingUpClient(HOMESERVER, accessToken, place, cryptoStorage)
       this.syncs.gapFound = (roomId, gap) => this.gapFound(roomId, gap)
       this.syncs.unprocessed = (roomId, events) => {
@@ -758,9 +775,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   /** In a line, a message that cannot be decrypted is tried once more, and then the owner is told. */
   private async handleUndecryptable(roomId: string, event: any, againMs: number): Promise<void> {
     // A deleted message has no ciphertext left.
-    if (typeof event?.content?.ciphertext !== "string" || Date.now() - event.origin_server_ts > UNDECRYPTABLE_MAX_AGE_MS) return
+    if (typeof event?.content?.ciphertext !== "string") return
     await this.relayRoomsRead(roomId)
     if (!this.roomSync?.isLine(roomId) || event.sender === await this.matrix!.getUserId() || !this.isUserAllowed(event.sender)) return
+    if (this.tooLate(roomId, event)) return
     await pause(Math.max(0, againMs - Date.now()), this.ending.signal)
     if (this.stopping) throw new LeftForNextStart()
     let opened: any
@@ -989,9 +1007,38 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
   }
 
+  /**
+   * Whether an event is too old to be passed on, as after the connector was off for days: what it asks for may be settled
+   * long since. The room hears how much that was, in one line behind everything that came with it.
+   */
+  private tooLate(roomId: string, event: any): boolean {
+    const [sentMs, oldestMs] = [sentAt(event), Date.now() - MESSAGE_LIFETIME_MS]
+    if (sentMs >= Math.max(oldestMs, this.firstStartMs)) return false
+    // A start without a place finds each room's last events, however old they are.
+    if (sentMs < this.firstStartMs - MESSAGE_LIFETIME_MS) return true
+    const events = this.leftOut.get(roomId)
+    if (events) events.push(event)
+    else {
+      this.leftOut.set(roomId, [event])
+      const line = this.tellLeftOut(roomId)
+      this.leftOutLines.add(line)
+      void line.then((told) => told && this.leftOutLines.delete(line))
+    }
+    return true
+  }
+
+  private async tellLeftOut(roomId: string): Promise<boolean> {
+    await this.syncs?.handedOut
+    for (let last; (last = this.lastInRoom.get(roomId)); ) if (!(await last)) return false
+    const events = this.leftOut.get(roomId)!
+    this.leftOut.delete(roomId)
+    return await this.inTurn(undefined, () => this.tell(roomId, `late-${events.at(-1).event_id}`, leftOutText(events)))
+  }
+
   /** Whether everything handed out so far is done, as soon as that is known. */
   private async handledSoFar(): Promise<boolean> {
-    return (await Promise.all(Array.from(this.underway.values(), ({ done }) => done))).every(Boolean)
+    const done = (await Promise.all(Array.from(this.underway.values(), ({ done }) => done))).every(Boolean)
+    return done && (await Promise.all(this.leftOutLines)).every(Boolean)
   }
 
   /** The relay has everything that was sent or typed before this; undefined until the first sync. */
@@ -1032,6 +1079,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const myUserId = await this.matrix!.getUserId()
     if (event.sender === myUserId || !this.isUserAllowed(event.sender)) return
     if (typeof event.event_id !== "string" || this.isDuplicateEvent(event.event_id)) return
+    if (this.tooLate(roomId, event)) return
     const context = normalizeMatrixEventContext({
       roomId,
       sender: event.sender,
@@ -1053,6 +1101,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   private async forwardToRelay(context: MatrixEventContext, event: any, query: string, implicit: boolean, extra: Partial<InboundRequest> = {}): Promise<void> {
+    if (this.tooLate(context.roomId, event)) return
     const request = relayInboundRequest(context, event, query, implicit, Date.now())
     Object.assign(request, extra)
     const typing = this.underway.get(event)?.typing ?? this.typingForwarder?.fence(context.roomId, context.sender)

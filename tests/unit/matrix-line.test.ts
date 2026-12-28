@@ -191,6 +191,58 @@ describe("what the relay does not take", () => {
   })
 })
 
+describe("what is older than a day", () => {
+  afterEach(() => { setSystemTime() })
+  const now = Date.UTC(2026, 11, 28, 12)
+  const old = <T extends object>(hours: number, event: T) => ({ ...event, origin_server_ts: now - hours * 3_600_000 })
+  const thumb = { type: "m.reaction", event_id: "$thumb", sender: OWNER, content: { "m.relates_to": { rel_type: "m.annotation", event_id: "$post", key: "👍" } } }
+
+  test("is not passed on, and the room hears once how much that was, behind everything that came with it", async () => {
+    setSystemTime(now)
+    const { said, taken, call, arrive } = setup()
+    const voice = text("", { msgtype: "m.audio", url: "mxc://example.org/a", info: { mimetype: "audio/ogg" } })
+    for (const event of [old(50, text("!oc one")), old(30, thumb), old(25, voice), text("!oc two")]) void arrive(MAIN, event)
+    await call("handledSoFar")
+    expect(taken.map((request) => request.text)).toEqual(["two"])
+    expect(said).toEqual([{
+      roomId: MAIN, msgtype: "m.notice",
+      body: "⚠ 2 messages and 1 reaction, written Dec 26, 10:00 AM to Dec 27, 11:00 AM, reached me too late and were not passed on. Please write again only what is still open.",
+    }])
+    void arrive(MAIN, old(26, text("!oc three")))
+    await call("handledSoFar")
+    expect(said[1]?.body).toStartWith("⚠ 1 message, written Dec 27, 10:00 AM, reached me too late and was not passed on.")
+  })
+
+  test("comes again on the next start, when the connector stops before the room heard of it", async () => {
+    setSystemTime(now)
+    const { said, connector, matrix, call, arrive } = setup()
+    matrix.doRequest = async () => {
+      Reflect.get(connector, "ending").abort()
+      throw Object.assign(new Error("away"), { statusCode: 502 })
+    }
+    expect(await arrive(MAIN, old(50, text("!oc one")))).toBe(true)
+    expect(await Reflect.get(connector, "handledSoFar").call(connector)).toBe(false)
+    expect(said).toEqual([])
+    void call
+  })
+
+  test("is no command that a first start finds in the rooms", async () => {
+    setSystemTime(now)
+    const { said, taken, connector, call, arrive } = setup()
+    Object.assign(connector, { firstStartMs: now })
+    for (const event of [old(200, text("!oc one")), old(3, text("!oc two")), text("!oc three")]) void arrive(MAIN, event)
+    await call("handledSoFar")
+    expect(taken.map((request) => request.text)).toEqual(["three"])
+    expect(said.map(({ body }) => body)).toEqual([expect.stringContaining("⚠ 1 message, written Dec 28, 9:00 AM, reached me too late")])
+
+    const later = text("!oc four")
+    setSystemTime(now + 30 * 3_600_000)
+    void arrive(MAIN, later)
+    await call("handledSoFar")
+    expect(said[1]?.body).toContain("⚠ 1 message, written Dec 28, 12:00 PM, reached me too late")
+  })
+})
+
 describe("after a start", () => {
   test("messages from the relay's rooms wait until those are known, and keep their order", async () => {
     const { taken, relay, roomSync, call } = setup()
@@ -248,18 +300,19 @@ describe("a message in a line that cannot be decrypted", () => {
     expect(said).toEqual([])
   })
 
-  test("is reported to the owner, unless it is old, deleted, somebody else's or in another room", async () => {
+  test("is reported to the owner, unless it is deleted, somebody else's or in another room", async () => {
     const { said, taken, roomSync, call } = setup()
     await roomSync.sync()
-    await call("handleUndecryptable", LINE, sealed({ origin_server_ts: Date.now() - 2 * 3_600_000 }), 0)
     await call("handleUndecryptable", LINE, sealed({ content: {} }), 0)
     await call("handleUndecryptable", LINE, sealed({ sender: "@stranger:example.org" }), 0)
     await call("handleUndecryptable", QUESTIONS, sealed(), 0)
     expect(said).toEqual([])
-    const event = sealed()
+    const event = sealed({ origin_server_ts: Date.now() - 2 * 3_600_000 })
     await call("handleUndecryptable", LINE, event, 0)
-    expect(said).toMatchObject([{ roomId: LINE, msgtype: "m.text", "m.relates_to": { "m.in_reply_to": { event_id: event.event_id } } }])
-    expect(said[0]?.body).toContain("could not decrypt this message")
+    await call("handleUndecryptable", LINE, sealed({ origin_server_ts: Date.now() - 25 * 3_600_000 }), 0)
+    await call("handledSoFar")
+    expect(said).toMatchObject([{ roomId: LINE, msgtype: "m.text", "m.relates_to": { "m.in_reply_to": { event_id: event.event_id } } }, { roomId: LINE, msgtype: "m.text" }])
+    expect(said.map(({ body }) => body)).toEqual([expect.stringContaining("could not decrypt this message"), expect.stringContaining("1 message, written")])
     expect(taken).toEqual([])
   })
 })

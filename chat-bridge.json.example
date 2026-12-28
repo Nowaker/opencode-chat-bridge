@@ -58,6 +58,7 @@
     "formatHtml": false,
     "threadIsolation": true,
     "respondToThreadReplies": true,
+    "maxMessageAgeHours": 24,
     "autoUploadFiles": false,
     "logInboundMessages": false
   },

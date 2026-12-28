@@ -29,6 +29,8 @@ export interface MatrixConfig {
   formatHtml: boolean
   threadIsolation: boolean  // true: per-thread sessions + thread replies, false: per-room
   respondToThreadReplies: boolean // Forward plain replies in active threads
+  /** Relay mode: how old a message may be, in hours, to still be passed on. */
+  maxMessageAgeHours: number
   /** Write inbound message bodies to stdout. The connector must decrypt an
    *  E2EE room to work at all, so without this the plaintext lands in the
    *  process log that encryption exists to avoid. */
@@ -288,6 +290,7 @@ const defaultConfig: ChatBridgeConfig = {
     formatHtml: false,
     threadIsolation: true,  // Per-thread sessions by default
     respondToThreadReplies: true,
+    maxMessageAgeHours: 24,
     logInboundMessages: false,
     autoUploadFiles: false,
   },
@@ -561,8 +564,16 @@ function normalizeResponseTimeZone(config: ChatBridgeConfig): void {
   delete config.responseTimeZone
 }
 
+function normalizeMatrix(config: ChatBridgeConfig): void {
+  const hours: unknown = config.matrix.maxMessageAgeHours
+  if (typeof hours === "number" && hours > 0 && Number.isFinite(hours)) return
+  config.matrix.maxMessageAgeHours = defaultConfig.matrix.maxMessageAgeHours
+  console.warn(`[CONFIG] Invalid matrix.maxMessageAgeHours; using ${config.matrix.maxMessageAgeHours}`)
+}
+
 function normalizeConfig(config: ChatBridgeConfig): void {
   normalizeResponseTimeZone(config)
+  normalizeMatrix(config)
   normalizeToolMessages(config)
   normalizeToolSummaries(config)
   normalizeSafeOutput(config)

@@ -421,6 +421,12 @@ describe("config", () => {
       expect(config.toolMessages.summaries?.unlistedTools).toBe("name")
     })
 
+    test.each([[undefined, 24], [72, 72], [0.5, 0.5], [0, 24], [-1, 24], ["48", 24], [null, 24]])("takes %p hours as the age limit of Matrix messages: %p", (given, expected) => {
+      const file = path.join(testDir, "chat-bridge.json")
+      fs.writeFileSync(file, JSON.stringify({ matrix: { maxMessageAgeHours: given } }))
+      expect(loadConfig(file).matrix.maxMessageAgeHours).toBe(expected)
+    })
+
     test("rejects a non-positive permission timeout", () => {
       writeConfig({ permissions: { interactive: true, timeoutSeconds: 0 } })
 
