@@ -3,7 +3,7 @@ import { MatrixConnector } from "../../connectors/matrix"
 import { RoomSync, type MatrixRoomsPort } from "../../connectors/matrix-rooms"
 import type { SyncObserver } from "../../connectors/matrix-typing"
 import { RelayClient, RelayError } from "../../src/relay/client"
-import type { InboundRequest, OutboxResponse, RoomsResponse } from "../../src/relay/types"
+import type { InboundRequest, OutboxResponse, RoomsResponse, VoiceRequest } from "../../src/relay/types"
 
 const BOT = "@bot:example.org"
 const OWNER = "@owner:example.org"
@@ -40,6 +40,7 @@ function setup() {
       taken.push(request)
       return { state: "accepted", relayId: `rly_${taken.length}` }
     },
+    voice: async (request: VoiceRequest) => await relay.inbound({ ...request, text: "(voice)" }),
     typing: () => relay.busy,
     /** Lasts until the test ends it. */
     outbox: (_route: string, _waitMs: number, says: unknown) => new Promise<OutboxResponse>((resolve) => {
@@ -56,6 +57,7 @@ function setup() {
     syncObserver: null as SyncObserver | null,
     getUserId: async () => BOT,
     getJoinedRoomMembers: async () => [BOT, OWNER],
+    downloadContent: async (_mxc: string) => ({ data: Buffer.from("audio"), contentType: "audio/ogg" }),
     doRequest: async (_method: string, path: string, _query: unknown, content: Record<string, unknown>) => {
       said.push({ roomId: decodeURIComponent(path.split("/")[5] ?? ""), ...content })
       return { event_id: `$said${said.length}` }
@@ -206,11 +208,11 @@ describe("what is older than a day", () => {
     expect(taken.map((request) => request.text)).toEqual(["two"])
     expect(said).toEqual([{
       roomId: MAIN, msgtype: "m.notice",
-      body: "⚠ 2 messages and 1 reaction, written Dec 26, 10:00 AM to Dec 27, 11:00 AM, reached me too late and were not passed on. Please write again only what is still open.",
+      body: "⚠ 2 messages and 1 reaction, written Dec 26, 10:00 AM to Dec 27, 11:00 AM, reached me too late or waited too long, and were not passed on. Please write again only what is still open.",
     }])
     void arrive(MAIN, old(26, text("!oc three")))
     await call("handledSoFar")
-    expect(said[1]?.body).toStartWith("⚠ 1 message, written Dec 27, 10:00 AM, reached me too late and was not passed on.")
+    expect(said[1]?.body).toStartWith("⚠ 1 message, written Dec 27, 10:00 AM, reached me too late or waited too long, and was not passed on.")
   })
 
   test("comes again on the next start, when the connector stops before the room heard of it", async () => {
@@ -240,6 +242,73 @@ describe("what is older than a day", () => {
     void arrive(MAIN, later)
     await call("handledSoFar")
     expect(said[1]?.body).toContain("⚠ 1 message, written Dec 28, 12:00 PM, reached me too late")
+  })
+})
+
+describe("what gets older than a day while it waits", () => {
+  afterEach(() => { setSystemTime() })
+  const now = Date.UTC(2026, 11, 28, 12)
+  const late = now + 24 * 3_600_000 + 1
+  const note = () => text("", { msgtype: "m.audio", url: "mxc://example.org/a", info: { mimetype: "audio/ogg" } })
+  const leftOut = { roomId: MAIN, body: expect.stringContaining("⚠ 1 message, written Dec 28, 12:00 PM, reached me too late or waited too long, and was not passed on.") }
+
+  test("is not handed over any more, whatever it waited for, and the room hears of it", async () => {
+    const waits: Array<[string, (world: ReturnType<typeof setup>) => void, () => ReturnType<typeof text>]> = [
+      ["for a relay that is away", ({ relay }) => {
+        const take = relay.inbound
+        let tries = 0
+        relay.inbound = async (request) => {
+          if (++tries > 1) return await take(request)
+          setSystemTime(late)
+          throw new RelayError("relay /v1/inbound: refused")
+        }
+      }, () => text("!oc hello")],
+      ["for the typing before it", ({ connector }) => {
+        Object.assign(connector, { typingForwarder: { fence: () => ({ passed: async () => { setSystemTime(late) } }) } })
+      }, () => text("!oc hello")],
+      ["for the homeserver", ({ matrix }) => {
+        matrix.getJoinedRoomMembers = async () => {
+          setSystemTime(late)
+          throw Object.assign(new Error("away"), { statusCode: 502 })
+        }
+      }, () => text("!oc hello")],
+      ["for its audio", ({ matrix }) => {
+        matrix.downloadContent = async () => {
+          setSystemTime(late)
+          return { data: Buffer.from("audio"), contentType: "audio/ogg" }
+        }
+      }, note],
+      ["for audio that cannot be had", ({ matrix }) => {
+        matrix.downloadContent = async () => {
+          setSystemTime(late)
+          throw Object.assign(new Error("away"), { statusCode: 502 })
+        }
+      }, note],
+    ]
+    for (const [what, wait, message] of waits) {
+      setSystemTime(now)
+      const world = setup()
+      wait(world)
+      await world.arrive(MAIN, message())
+      await world.call("handledSoFar")
+      expect({ what, taken: world.taken, said: world.said }).toMatchObject({ what, taken: [], said: [leftOut] })
+    }
+  })
+
+  test("is not called lost when the relay may have it", async () => {
+    for (const reason of [new RelayError("relay /v1/inbound: timed out", undefined, true), new RelayError("relay /v1/inbound: HTTP 500", 500)]) {
+      setSystemTime(now)
+      const { said, taken, relay, call, arrive } = setup()
+      relay.inbound = async () => {
+        setSystemTime(late)
+        throw reason
+      }
+      const message = text("!oc hello")
+      await arrive(MAIN, message)
+      await call("handledSoFar")
+      expect(taken).toEqual([])
+      expect(said).toMatchObject([{ body: expect.stringContaining("I can't tell whether this was passed on"), "m.relates_to": { event_id: message.event_id } }])
+    }
   })
 })
 

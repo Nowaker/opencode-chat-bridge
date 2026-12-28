@@ -20,9 +20,15 @@ import type {
 /** What the relay answers, with HTTP 200, to anything it is given while it ends. It took nothing; the one that starts next will. */
 const STOPPING = "relay is stopping"
 
-/** `status` is absent when the relay was not reached at all, or was about to end. */
+/** What Bun says when nobody listens on the socket. */
+const NOBODY_THERE = new Set<unknown>(["ECONNREFUSED", "ENOENT"])
+
+/**
+ * `status` is absent when the relay gave no answer, or was about to end. `mayHaveArrived`: whether it may have taken what
+ * it was given all the same.
+ */
 export class RelayError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(message: string, readonly status?: number, readonly mayHaveArrived = status !== undefined && status >= 500 && status !== 503) {
     super(message)
     this.name = "RelayError"
   }
@@ -50,7 +56,8 @@ export class RelayClient {
         signal: AbortSignal.timeout(timeoutMs),
       } as RequestInit)
     } catch (error) {
-      throw new RelayError(`relay ${path}: ${error instanceof Error ? error.message : String(error)}`)
+      const code = error instanceof Error && "code" in error ? error.code : undefined
+      throw new RelayError(`relay ${path}: ${error instanceof Error ? error.message : String(error)}`, undefined, !NOBODY_THERE.has(code))
     }
     const payload = (await response.json().catch(() => null)) as T & { error?: string; state?: string; reason?: string }
     if (!response.ok) {

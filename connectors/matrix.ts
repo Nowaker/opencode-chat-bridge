@@ -112,9 +112,9 @@ import {
 } from "./matrix-thread-helpers"
 import { diagnoseEmptyResponse } from "../src/acp-response-diagnostics"
 import { errorSummary, failureKind, forLog, sdkLogger, statusOf } from "./matrix-errors"
-import { LeftForNextStart, patiently, pause } from "./matrix-patience"
+import { LeftForNextStart, patiently, pause, TooLate, type Patience } from "./matrix-patience"
 import { resolveMatrixAccessToken, writePrivateFileAtomically } from "./matrix-auth"
-import { RelayClient } from "../src/relay/client"
+import { RelayClient, RelayError } from "../src/relay/client"
 import { fetchVoiceAudio } from "../src/relay/voice"
 import { downloadMatrixAudio, matrixAudio, matrixVoiceRequest, type MatrixAudio, type MatrixMediaClient } from "./matrix-media"
 import type { InboundRequest, InboundResponse, OutboxItem, TypingRequest } from "../src/relay/types"
@@ -148,6 +148,8 @@ const TYPING_REFRESH_MS = 20_000
 const ROOM_SYNC_MS = 30_000
 /** How long a stop takes at most, whatever is in hand. launchd kills a service 20 s after it told it to stop. */
 const STOP_WAIT_MS = 10_000
+/** What the owner reads when a message may have reached the relay, or not. */
+const UNKNOWN = "⚠ An error came up here, so I can't tell whether this was passed on. Please check before you write it again."
 /** What a line's session cannot be given, by message type. */
 const LINE_ATTACHMENTS: Record<string, string> = {
   "m.image": "Pictures", "m.video": "Videos", "m.file": "Files", "m.location": "Locations",
@@ -186,7 +188,7 @@ function leftOutText(events: readonly any[]): string {
   const what = count.filter(([many]) => many > 0).map(([many, name]) => `${many} ${name}${many === 1 ? "" : "s"}`).join(" and ")
   const times = events.map(sentAt)
   const [first, last] = [localTime(Math.min(...times)), localTime(Math.max(...times))]
-  return `⚠ ${what}, written ${first}${last === first ? "" : ` to ${last}`}, reached me too late and ${events.length === 1 ? "was" : "were"} not passed on. Please write again only what is still open.`
+  return `⚠ ${what}, written ${first}${last === first ? "" : ` to ${last}`}, reached me too late or waited too long, and ${events.length === 1 ? "was" : "were"} not passed on. Please write again only what is still open.`
 }
 
 /** A time as the owner reads it, such as "Dec 28, 5:31 AM". */
@@ -828,9 +830,9 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   /** Makes a request until it goes through; see `Patience`. */
-  private patiently<T>(what: string, untilMs: number, request: () => Promise<T>, waiting?: () => Promise<void>): Promise<T> {
+  private patiently<T>(what: string, untilMs: number, request: () => Promise<T>, more: Pick<Patience, "before" | "waiting"> = {}): Promise<T> {
     return patiently(request, {
-      delaysMs: this.retryDelaysMs, untilMs, ending: this.ending.signal, waiting, failed: (summary) => this.logError(`${what} failed: ${summary}`),
+      ...more, delaysMs: this.retryDelaysMs, untilMs, ending: this.ending.signal, failed: (summary) => this.logError(`${what} failed: ${summary}`),
     })
   }
 
@@ -999,11 +1001,13 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       await handle()
     } catch (err) {
       if (err instanceof LeftForNextStart) throw err
-      this.logError(`Failed to handle ${event.event_id}:`, err)
+      if (err instanceof TooLate) this.log(`${event.event_id} got too old`)
+      else this.logError(`Failed to handle ${event.event_id}:`, err)
       if (!this.relay || !this.isChannelAllowedQuietly(roomId) || !this.isUserAllowedQuietly(event.sender)) return
+      if (err instanceof TooLate && this.tooLate(roomId, event)) return
       await this.notDelivered(this.contextOf(roomId, event), event, failureKind(err) === "refused"
         ? `⚠ This was refused, so nothing of it was passed on: ${errorSummary(err)}`
-        : "⚠ An error came up here, so I can't tell whether this was passed on. Please check before you write it again.")
+        : UNKNOWN)
     }
   }
 
@@ -1095,8 +1099,13 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         return client.crypto.decryptMedia(file)
       },
     }
-    const download = () => this.patiently(`Downloading ${event.event_id}`, sentAt(event) + MESSAGE_LIFETIME_MS, () => downloadMatrixAudio(media, audio.source))
-    const bytes = await fetchVoiceAudio({ log: (line) => this.log(line), warn: (text) => this.notDelivered(context, event, text) }, audio.declaredBytes, download)
+    const untilMs = sentAt(event) + MESSAGE_LIFETIME_MS
+    const download = () => this.patiently(`Downloading ${event.event_id}`, untilMs, () => downloadMatrixAudio(media, audio.source))
+    const warn = async (text: string) => {
+      if (Date.now() > untilMs) throw new TooLate()
+      await this.notDelivered(context, event, text)
+    }
+    const bytes = await fetchVoiceAudio({ log: (line) => this.log(line), warn }, audio.declaredBytes, download)
     if (bytes) await this.handOver(context, event, () => this.relay!.voice(matrixVoiceRequest(context, event, audio, Date.now()), bytes))
   }
 
@@ -1106,22 +1115,34 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     Object.assign(request, extra)
     const typing = this.underway.get(event)?.typing ?? this.typingForwarder?.fence(context.roomId, context.sender)
     if (typing?.watermark) request.typingWatermark = typing.watermark
-    await this.handOver(context, event, async () => {
-      await typing?.passed(TYPING_FENCE_MS)
-      return await this.relay!.inbound(request)
-    })
+    await this.handOver(context, event, () => this.relay!.inbound(request), typing)
   }
 
   /**
-   * Gives something to the relay until it has it. It takes a prompt only once, by its event id, so another try after a
-   * lost answer is no second prompt.
+   * Gives something to the relay until it has it, or until it is too old. The relay takes a prompt only once, by its event
+   * id, so another try after a lost answer is no second prompt.
    */
-  private async handOver(context: MatrixEventContext, event: any, give: () => Promise<InboundResponse>): Promise<void> {
-    const result = await this.patiently(`[RELAY] handing over [${context.sessionId}]`, sentAt(event) + MESSAGE_LIFETIME_MS, give, async () => {
+  private async handOver(context: MatrixEventContext, event: any, give: () => Promise<InboundResponse>, typing?: TypingFence): Promise<void> {
+    let mayHaveArrived = false
+    const attempt = () => give().catch((err) => {
+      if (err instanceof RelayError && err.mayHaveArrived) mayHaveArrived = true
+      throw err
+    })
+    const waiting = async () => {
       const text = "⏳ The relay can't be reached right now. This and whatever you write after it waits here and goes on by itself, so there is no need to write it again."
       await this.sendLine(context.roomId, `waiting-${context.eventId}`, "m.notice", text, this.relationTo(context, event))
         .catch((err) => this.logError(`Nobody in ${context.roomId} was told about the wait:`, err))
-    })
+    }
+    let result: InboundResponse
+    try {
+      result = await this.patiently(`[RELAY] handing over [${context.sessionId}]`, sentAt(event) + MESSAGE_LIFETIME_MS, attempt, {
+        before: async () => { await typing?.passed(TYPING_FENCE_MS) }, waiting,
+      })
+    } catch (err) {
+      if (err instanceof LeftForNextStart || !mayHaveArrived) throw err
+      this.logError(`[RELAY] nobody knows whether ${context.eventId} was taken:`, err)
+      return await this.notDelivered(context, event, UNKNOWN)
+    }
     const detail = [result.relayId, result.reason].filter(Boolean).join(": ")
     this.log(`[RELAY] ${result.state}${detail ? ` ${detail}` : ""} [${context.sessionId}]`)
   }

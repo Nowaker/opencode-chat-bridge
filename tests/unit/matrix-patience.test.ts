@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test"
-import { LeftForNextStart, patiently, type Patience } from "../../connectors/matrix-patience"
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
+import { LeftForNextStart, patiently, TooLate, type Patience } from "../../connectors/matrix-patience"
 import { RelayError } from "../../src/relay/client"
 
 const away = new RelayError("relay /v1/inbound: refused")
@@ -26,16 +26,28 @@ function setup(outcomes: unknown[], options: Partial<Patience> = {}) {
 }
 
 describe("a request that has to go through", () => {
+  afterEach(() => { setSystemTime() })
   test("is made again for as long as whoever is asked is away, which is said once", async () => {
     const { steps, done } = setup([away, away, away, away, away, "there"])
     expect(await done()).toBe("there")
     expect(steps).toEqual(["try", away.message, "try", "try", "waiting", "try", "try", "try"])
   })
 
-  test("is given up on whoever is away when its time is over", async () => {
-    const { steps, done } = setup([away, away], { untilMs: 0 })
-    expect(await done().catch((error: unknown) => error)).toBe(away)
-    expect(steps).toEqual(["try", away.message])
+  test("is not made after its time: not once more, and not at all when what comes before it took too long", async () => {
+    setSystemTime(1_000)
+    const again = setup([away, "too late"], { untilMs: 2_000, failed: () => { setSystemTime(2_001) } })
+    expect(await again.done().catch((error: unknown) => error)).toBeInstanceOf(TooLate)
+    expect(again.steps).toEqual(["try"])
+    setSystemTime(1_000)
+    const first = setup(["too late"], { untilMs: 2_000, before: async () => { setSystemTime(2_001) } })
+    expect(await first.done().catch((error: unknown) => error)).toBeInstanceOf(TooLate)
+    expect(first.steps).toEqual([])
+  })
+
+  test("waits no longer for its next try than it has time", async () => {
+    // A try in the last millisecond is still in time.
+    const { done } = setup(Array(50).fill(away), { delaysMs: [3_600_000], untilMs: Date.now() + 20 })
+    expect(await done().catch((error: unknown) => error)).toBeInstanceOf(TooLate)
   })
 
   test("gets only a few tries when it fails there, and one when it is refused", async () => {

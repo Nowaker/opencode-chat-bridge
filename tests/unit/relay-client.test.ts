@@ -12,6 +12,24 @@ function relay(answer: object) {
   return new RelayClient("/relay.sock", Object.assign(async () => Response.json(answer), { preconnect: () => {} }))
 }
 
+describe("a request without an answer", () => {
+  const failing = (error: Error) => new RelayClient("/relay.sock", Object.assign(async () => { throw error }, { preconnect: () => {} }))
+  const mayHaveArrived = async (client: RelayClient) => Reflect.get(await client.inbound(message).catch((error: unknown) => error) as object, "mayHaveArrived")
+
+  test("may have arrived, unless nobody was there to take it", async () => {
+    for (const code of ["ECONNREFUSED", "ENOENT"]) expect(await mayHaveArrived(failing(Object.assign(new TypeError(code), { code })))).toBe(false)
+    expect(await mayHaveArrived(failing(Object.assign(new TypeError("closed"), { code: "ECONNRESET" })))).toBe(true)
+    expect(await mayHaveArrived(failing(new DOMException("timed out", "TimeoutError")))).toBe(true)
+    // What Bun says of a socket that is not there.
+    expect(await mayHaveArrived(new RelayClient(`/nowhere/${crypto.randomUUID()}.sock`))).toBe(false)
+  })
+
+  test("and an answer says whether it did", async () => {
+    expect([400, 429, 503, 500].map((status) => new RelayError("", status).mayHaveArrived)).toEqual([false, false, false, true])
+    expect(await mayHaveArrived(relay({ state: "rejected", reason: "relay is stopping" }))).toBe(false)
+  })
+})
+
 describe("the relay's answers", () => {
   test("one that says it is stopping took nothing: the same as a relay that is not there", async () => {
     const stopping = relay({ state: "rejected", reason: "relay is stopping" })
