@@ -59,6 +59,12 @@ describe("a request that has to go through", () => {
     expect(unwanted.steps).toEqual(["try", refused.message])
   })
 
+  test("gets only a few tries in all when nothing may wait for it", async () => {
+    const { steps, done } = setup([away, broken, away, "there"], { few: true })
+    expect(await done().catch((error: unknown) => error)).toBe(away)
+    expect(steps.filter((step) => step === "try")).toHaveLength(3)
+  })
+
   test("waits as long as a rate limit asks for", async () => {
     const limited = Object.assign(new Error("Too Many Requests"), { statusCode: 429, errcode: "M_LIMIT_EXCEEDED", retryAfterMs: 50 })
     const { done } = setup([limited, "there"])

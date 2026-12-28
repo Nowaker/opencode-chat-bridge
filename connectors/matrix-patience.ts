@@ -28,6 +28,8 @@ export async function pause(ms: number, ending: AbortSignal): Promise<void> {
 export interface Patience {
   /** The pauses between the tries. One that fails gets no more tries than that; whoever is away is asked again after each last pause. */
   readonly delaysMs: readonly number[]
+  /** Whoever is away is not waited for either: no more tries than for one that fails. */
+  readonly few?: boolean
   /** After that no request is made. */
   readonly untilMs: number
   /** The connector stops: no more pauses, and what still fails is left for the next start. */
@@ -55,7 +57,8 @@ export async function patiently<T>(request: () => Promise<T>, patience: Patience
       if (summary !== last) patience.failed(summary)
       last = summary
       if (ending.aborted) throw new LeftForNextStart()
-      const kind = failureKind(error)
+      const reason = failureKind(error)
+      const kind = reason === "away" && patience.few ? "failed" : reason
       if (kind === "refused" || (kind === "failed" && tries.failed === delaysMs.length)) throw error
       const tried = tries[kind]++
       if (tried === delaysMs.length) await patience.waiting?.()

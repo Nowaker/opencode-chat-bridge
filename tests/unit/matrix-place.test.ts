@@ -125,7 +125,13 @@ describe("a gap", () => {
     const endless = setup(null)
     endless.client.doRequest = async () => ({ chunk: [event(`$${page}`)], end: `p${++page}` })
     const read = await readGap(endless.client, ROOM, gap, straight)
-    expect([read.events.length, read.whole]).toEqual([50, false])
+    expect([read.events.length, page, read.whole]).toEqual([5_000, 5_000, false])
+    const generous = setup({ chunk: Array.from({ length: 5_003 }, (_, i) => event(`$${5_003 - i}`)) })
+    const newest = await readGap(generous.client, ROOM, gap, straight)
+    expect([newest.events.length, newest.events[0], newest.whole]).toEqual([5_000, event("$4"), false])
+    const stuck = setup({ chunk: [event("$3")], end: "p2" }, { chunk: [event("$2")], end: "p2" })
+    expect(await readGap(stuck.client, ROOM, gap, straight)).toEqual({ events: [event("$2"), event("$3")], whole: false })
+    expect(stuck.asked).toEqual(["p3", "p2"])
   })
 
   test("is left for the next start when the connector stops", async () => {

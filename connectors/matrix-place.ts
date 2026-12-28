@@ -18,9 +18,9 @@ import { writePrivateFileAtomically } from "./matrix-auth"
 import { LeftForNextStart } from "./matrix-patience"
 import { TypingAwareClient } from "./matrix-typing"
 
-/** The most events asked for at once, and after how many answers a gap counts as too long. */
+/** The most events asked for at once, and how many of a gap are read. */
 const PAGE_EVENTS = 100
-const MAX_PAGES = 50
+const MAX_GAP_EVENTS = 5_000
 /** How often a sync the library cannot process is asked for before its messages are given out without it. */
 const SYNC_TRIES = 5
 
@@ -98,7 +98,7 @@ export async function readGap(
 ): Promise<{ events: unknown[]; whole: boolean }> {
   const newestFirst: unknown[] = []
   let from = gap.from
-  for (let page = 0; page < MAX_PAGES && from !== undefined; page++) {
+  while (from !== undefined && newestFirst.length < MAX_GAP_EVENTS) {
     const query = { dir: "b", from, to: gap.to, limit: PAGE_EVENTS }
     let answer: unknown
     try {
@@ -109,10 +109,12 @@ export async function readGap(
     }
     if (!isRecord(answer) || !Array.isArray(answer.chunk)) break
     newestFirst.push(...answer.chunk)
-    if (typeof answer.end !== "string" || answer.end === from) return { events: newestFirst.reverse(), whole: true }
-    from = answer.end
+    if (newestFirst.length > MAX_GAP_EVENTS) break
+    if (typeof answer.end !== "string") return { events: newestFirst.reverse(), whole: true }
+    // An answer that leads nowhere is no end.
+    from = answer.end === from ? undefined : answer.end
   }
-  return { events: newestFirst.reverse(), whole: false }
+  return { events: newestFirst.slice(0, MAX_GAP_EVENTS).reverse(), whole: false }
 }
 
 /** Each joined room's timeline in a raw sync. */

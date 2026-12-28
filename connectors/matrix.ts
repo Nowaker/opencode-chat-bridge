@@ -771,7 +771,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       this.logError(`Not all older messages of ${roomId} could be read, only ${events.length}`)
       const since = sinceMs === undefined ? "while I was off" : `after ${localTime(sinceMs)}`
       const next = events[0] ?? gap.next
-      await this.tell(roomId, `gap-${gap.from ?? gap.to}`, `⚠ I could not read everything that was written here ${since}${next ? ` and before ${localTime(sentAt(next))}` : ""}, so some of it was not passed on. If something in it is still open, please write it again.`)
+      await this.tell(roomId, `gap-${gap.from ?? gap.to}`, `⚠ I could not read everything that was written here ${since}${next ? ` and before ${localTime(sentAt(next))}` : ""}, so some of it was not passed on. If something in it is still open, please write it again.`, { few: true })
     })
   }
 
@@ -803,7 +803,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
    */
   private async notDelivered(context: MatrixEventContext, event: unknown, text: string): Promise<void> {
     if (this.stopping) throw new LeftForNextStart()
-    await this.tell(context.roomId, `failed-${context.eventId}`, text, this.relationTo(context, event))
+    await this.tell(context.roomId, `failed-${context.eventId}`, text, { relation: this.relationTo(context, event) })
   }
 
   /** Where a line about an event belongs: in its thread, or in a Reply when it can begin none, as an edit or a reaction. */
@@ -814,11 +814,14 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     return this.threadIsolation ? buildThreadRelation(context.eventId, context.eventId) : undefined
   }
 
-  /** Posts a line of the connector's own as soon as the homeserver takes it. However often one `id` is tried, it is one line. */
-  private async tell(roomId: string, id: string, text: string, relation?: object): Promise<void> {
+  /**
+   * Posts a line of the connector's own as soon as the homeserver takes it. However often one `id` is tried, it is one
+   * line. `few`: it is about many messages and may not hold up the next ones, so it gets six tries in all.
+   */
+  private async tell(roomId: string, id: string, text: string, { relation, few }: { relation?: object; few?: boolean } = {}): Promise<void> {
     const msgtype = this.roomSync?.isLine(roomId) ? "m.text" : "m.notice"
     try {
-      await this.patiently(`Telling ${roomId}`, Date.now() + MESSAGE_LIFETIME_MS, () => this.sendLine(roomId, id, msgtype, text, relation))
+      await this.patiently(`Telling ${roomId}`, Date.now() + MESSAGE_LIFETIME_MS, () => this.sendLine(roomId, id, msgtype, text, relation), { few })
     } catch (err) {
       if (err instanceof LeftForNextStart) throw err
       this.logError(`Nobody in ${roomId} was told: ${text}`)
@@ -831,7 +834,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   /** Makes a request until it goes through; see `Patience`. */
-  private patiently<T>(what: string, untilMs: number, request: () => Promise<T>, more: Pick<Patience, "before" | "waiting"> = {}): Promise<T> {
+  private patiently<T>(what: string, untilMs: number, request: () => Promise<T>, more: Pick<Patience, "before" | "few" | "waiting"> = {}): Promise<T> {
     return patiently(request, {
       ...more, delaysMs: this.retryDelaysMs, untilMs, ending: this.ending.signal, failed: (summary) => this.logError(`${what} failed: ${summary}`),
     })
@@ -1032,10 +1035,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
   private async tellLeftOut(roomId: string): Promise<boolean> {
     await this.syncs?.handedOut
-    for (let last; (last = this.lastInRoom.get(roomId)); ) if (!(await last)) return false
+    if (!(await (this.lastInRoom.get(roomId) ?? true))) return false
     const events = this.leftOut.get(roomId)!
     this.leftOut.delete(roomId)
-    return await this.inTurn(undefined, () => this.tell(roomId, `late-${events.at(-1).event_id}`, leftOutText(events)))
+    return await this.inTurn(undefined, () => this.tell(roomId, `late-${events.at(-1).event_id}`, leftOutText(events), { few: true }))
   }
 
   /** Whether everything handed out so far is done, as soon as that is known. */

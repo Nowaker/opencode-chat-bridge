@@ -229,6 +229,28 @@ describe("what is older than a day", () => {
     expect(said[1]?.body).toStartWith("⚠ 1 message, written Dec 27, 10:00 AM, reached me too late or waited too long, and was not passed on.")
   })
 
+  test("holds up nothing for long when the homeserver does not take the line, and waits for nothing that came later", async () => {
+    setSystemTime(now)
+    const { said, relay, matrix, call, arrive } = setup()
+    const post = matrix.doRequest
+    let tries = 0
+    matrix.doRequest = async () => {
+      tries++
+      throw Object.assign(new Error("away"), { statusCode: 503 })
+    }
+    void arrive(MAIN, old(50, text("!oc one")))
+    expect<unknown>(await call("handledSoFar")).toBe(true)
+    expect({ tries, said }).toEqual({ tries: 3, said: [] })
+
+    matrix.doRequest = post
+    const heard = arrive(MAIN, old(50, text("!oc two")))
+    await heard
+    relay.busy = new Promise(() => {})
+    void arrive(MAIN, text("!oc three"))
+    while (said.length === 0) await new Promise((resolve) => setImmediate(resolve))
+    expect(said[0]?.body).toStartWith("⚠ 1 message, written Dec 26, 10:00 AM")
+  })
+
   test("comes again on the next start, when the connector stops before the room heard of it", async () => {
     setSystemTime(now)
     const { said, connector, matrix, call, arrive } = setup()
