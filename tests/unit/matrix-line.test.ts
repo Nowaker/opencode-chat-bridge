@@ -443,12 +443,40 @@ describe("after a start", () => {
   })
 
   test("a message waits for the relay's rooms no longer than it may be passed on, and then lets the place go on", async () => {
-    const { said, taken, call, arrive } = setup()
+    const { said, taken, connector, call, arrive } = setup()
     const dayAgo = Date.now() - 24 * 3_600_000
+    Object.assign(connector, { startedMs: dayAgo })
     void arrive("!unknown:example.org", { ...text("hello"), origin_server_ts: dayAgo + 20 })
     void arrive("!unknown:example.org", { ...text("and this"), origin_server_ts: dayAgo + 30 })
     expect<unknown>(await call("handledSoFar")).toBe(true)
     expect({ said, taken }).toEqual({ said: [], taken: [] })
+  })
+
+  test("a message that is too old when it comes waits for them as well, so that its room hears of it", async () => {
+    const { said, taken, roomSync, call, arrive } = setup()
+    void arrive(QUESTIONS, { ...text("hello"), origin_server_ts: Date.now() - 50 * 3_600_000 })
+    // Goes off after any timer that was set before it for a moment that had passed.
+    await new Promise((resolve) => setTimeout(resolve, 1))
+    await roomSync.sync()
+    await call("handledSoFar")
+    expect(taken).toEqual([])
+    expect(said).toMatchObject([{ roomId: QUESTIONS, body: expect.stringMatching(/^⚠ 1 message, written .* was not passed on\./) }])
+  })
+
+  test("a gap waits for them from when it was found, not from when its turn comes", async () => {
+    const day = 24 * 3_600_000
+    const now = Date.UTC(2026, 11, 28, 12)
+    setSystemTime(now)
+    try {
+      const { connector, call, arrive } = setup()
+      Object.assign(connector, { startedMs: now - day, syncs: { handedOut: Promise.resolve(true) } })
+      void arrive("!unknown:example.org", { ...text("before it"), origin_server_ts: now - day })
+      void call("gapFound", "!unknown:example.org", { from: "t2", to: "t1", next: undefined })
+      setSystemTime(now + day + 1)
+      expect<unknown>(await call("handledSoFar")).toBe(true)
+    } finally {
+      setSystemTime()
+    }
   })
 })
 

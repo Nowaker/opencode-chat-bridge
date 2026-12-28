@@ -217,6 +217,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private typingForwarder: TypingForwarder | null = null
   /** This run of the connector, named in its typing reports and its polls: the relay tells runs apart by it. */
   private readonly runId = crypto.randomUUID()
+  private readonly startedMs = Date.now()
   /** When the last sync that was processed had been asked for: every event the homeserver had by then has reached its handler. */
   private syncAskedMs: number | undefined
   /** Events whose handler is not done, so the relay may not have them; `done` is false for one left for the next start; `typing` is what came before one that has to wait its turn. */
@@ -712,13 +713,16 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   /**
    * After a start, messages arrive before the relay's rooms have been read.
    * One from a room nobody configured waits for them here, since it would be
-   * dropped as a stranger's otherwise, but only until it is too old.
+   * dropped as a stranger's otherwise, but only until it is too old. One from
+   * before the start waits as if it came with the start: only a room that is
+   * known can hear what came too late.
    */
   private async relayRoomsRead(roomId: string, sentMs: number): Promise<void> {
     if (super.isChannelAllowedQuietly(roomId) || !this.roomSync) return
+    const untilMs = Math.max(sentMs, this.startedMs) + MESSAGE_LIFETIME_MS
     const late = Promise.withResolvers<"late">()
     // A longer timer than that would go off at once.
-    const timer = setTimeout(() => late.resolve("late"), Math.min(sentMs + MESSAGE_LIFETIME_MS + 1 - Date.now(), 2 ** 31 - 1))
+    const timer = setTimeout(() => late.resolve("late"), Math.min(untilMs + 1 - Date.now(), 2 ** 31 - 1))
     const read = await Promise.race([this.roomSync.loaded.then(() => true), this.ended, late.promise])
     clearTimeout(timer)
     if (read === "late") throw new TooLate()
@@ -776,11 +780,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   /** Has what a sync left out of a room handed over before the events the sync has. Only this room waits for it. */
   private gapFound(roomId: string, gap: Gap): void {
     const sinceMs = this.syncAskedMs
+    const foundMs = Date.now()
     const { handedOut } = this.syncs!
     void this.track(roomId, { event_id: "older messages", origin_server_ts: sinceMs ?? 0 }, async () => {
       // The keys to these messages come with the same sync. One that failed comes again, and its gap with it.
       if (!(await handedOut)) return
-      await this.relayRoomsRead(roomId, Date.now())
+      await this.relayRoomsRead(roomId, foundMs)
       if (!this.isChannelAllowedQuietly(roomId) || IGNORE_ROOMS.has(roomId)) return
       const untilMs = Date.now() + GAP_LIFETIME_MS
       const { events, whole } = await readGap(this.matrix!, roomId, gap, (request) => this.patiently(`Reading older messages of ${roomId}`, untilMs, request))
