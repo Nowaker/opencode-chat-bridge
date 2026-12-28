@@ -9,14 +9,15 @@
  * done. What comes twice after that counts once: the relay knows each event by
  * its id.
  */
-import { LogService, SimpleFsStorageProvider } from "matrix-bot-sdk"
+import { LogService, SimpleFsStorageProvider, type MatrixClient } from "matrix-bot-sdk"
+import { LeftForNextStart } from "./matrix-patience"
 import { TypingAwareClient } from "./matrix-typing"
 
-/** The most a homeserver has to give at once, and where a room's gap is given up as endless. */
+/** The most events asked for at once, and after how many answers a gap counts as too long. */
 const PAGE_EVENTS = 100
 const MAX_PAGES = 50
-/** The waits before older events are asked for again; the last one repeats. */
-const RETRY_MS = [1_000, 3_000, 10_000, 30_000]
+/** How often a sync the library cannot process is asked for before its messages are given out without it. */
+const SYNC_TRIES = 5
 
 export class SettledPlace extends SimpleFsStorageProvider {
   private newest = 0
@@ -41,64 +42,94 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function refused(error: unknown): boolean {
-  const status = isRecord(error) ? error.statusCode : undefined
-  return typeof status === "number" && status >= 400 && status < 500 && status !== 429
+/** What a sync left out of a room: the events after the place it was asked from, `to`, and before the ones it lists, `from`. */
+export interface Gap {
+  readonly from: string | undefined
+  readonly to: string
+  /** The first event the sync lists. */
+  readonly next: unknown
 }
 
-/** Hands out every event of its rooms, in order, and has its place stored only afterwards. */
+/**
+ * A sync lists only a room's newest events, ten by default, and says `limited` when there were more, as after the
+ * connector was off for a while. This reads the others, oldest first. `whole` is false when some are missing: the
+ * homeserver would not give them, or there were too many. `ask` makes a request until it goes through, or throws.
+ */
+export async function readGap(
+  client: MatrixClient, roomId: string, gap: Gap, ask: (request: () => Promise<unknown>) => Promise<unknown>,
+): Promise<{ events: unknown[]; whole: boolean }> {
+  const newestFirst: unknown[] = []
+  let from = gap.from
+  for (let page = 0; page < MAX_PAGES && from !== undefined; page++) {
+    const query = { dir: "b", from, to: gap.to, limit: PAGE_EVENTS }
+    let answer: unknown
+    try {
+      answer = await ask(() => client.doRequest("GET", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages`, query))
+    } catch (error) {
+      if (error instanceof LeftForNextStart) throw error
+      break
+    }
+    if (!isRecord(answer) || !Array.isArray(answer.chunk)) break
+    newestFirst.push(...answer.chunk)
+    if (typeof answer.end !== "string" || answer.end === from) return { events: newestFirst.reverse(), whole: true }
+    from = answer.end
+  }
+  return { events: newestFirst.reverse(), whole: false }
+}
+
+/** Each joined room's timeline in a raw sync. */
+function timelines(raw: unknown): Array<[string, Record<string, unknown>]> {
+  const rooms = isRecord(raw) && isRecord(raw.rooms) && isRecord(raw.rooms.join) ? raw.rooms.join : {}
+  return Object.entries(rooms).flatMap(([roomId, room]): Array<[string, Record<string, unknown>]> =>
+    isRecord(room) && isRecord(room.timeline) ? [[roomId, room.timeline]] : [])
+}
+
+/** Has its place stored only after a sync was processed, and goes behind no sync that was not. */
 export class CatchingUpClient extends TypingAwareClient {
   protected override persistTokenAfterSync = true
-  private since = ""
+  /** Told of each room's gap before the events behind it are given out. */
+  gapFound?: (roomId: string, gap: Gap) => void
+  /** Given a room's events when the library cannot process their sync. */
+  unprocessed?: (roomId: string, events: readonly unknown[]) => void
+  /** Whether the sync being given out, or else the last one, was processed. If not, it comes again. */
+  handedOut: Promise<boolean> = Promise.resolve(true)
+  private position = ""
+  private failures = 0
 
   protected override doSync(token: string): Promise<unknown> {
-    this.since = token
-    return super.doSync(token)
+    // The library goes on behind a sync it could not process.
+    if (this.failures === 0) this.position = token
+    return super.doSync(this.position)
   }
 
   protected override async processSync(
     raw: unknown,
     emitFn?: (emitEventType: string, ...payload: unknown[]) => Promise<unknown>,
   ): Promise<unknown> {
-    const rooms = isRecord(raw) && isRecord(raw.rooms) ? raw.rooms.join : undefined
-    if (this.since && isRecord(rooms)) {
-      for (const [roomId, room] of Object.entries(rooms)) if (isRecord(room)) await this.complete(roomId, room.timeline)
-    }
-    return await super.processSync(raw, emitFn)
-  }
-
-  /**
-   * A sync lists only a room's newest events, ten by default, and says
-   * `limited` when there were more, as after the connector was off for a while.
-   */
-  private async complete(roomId: string, timeline: unknown): Promise<void> {
-    if (!isRecord(timeline) || timeline.limited !== true || !Array.isArray(timeline.events)) return
-    const missing: unknown[] = []
-    let from = timeline.prev_batch
-    for (let page = 0; typeof from === "string"; page++) {
-      if (page === MAX_PAGES) {
-        LogService.error("CatchingUpClient", `${roomId}: more than ${missing.length} events since the last sync; older ones are left out`)
-        break
+    const processed = Promise.withResolvers<boolean>()
+    this.handedOut = processed.promise
+    if (this.position) {
+      for (const [roomId, timeline] of timelines(raw)) {
+        if (timeline.limited !== true) continue
+        const from = typeof timeline.prev_batch === "string" ? timeline.prev_batch : undefined
+        this.gapFound?.(roomId, { from, to: this.position, next: Array.isArray(timeline.events) ? timeline.events[0] : undefined })
       }
-      const answer = await this.olderEvents(roomId, from)
-      if (Array.isArray(answer?.chunk)) missing.push(...answer.chunk)
-      from = answer?.end === from ? undefined : answer?.end
     }
-    timeline.events.unshift(...missing.reverse())
-  }
-
-  /** One page of what came between the last sync and `from`, newest first. Asks until it has an answer, as the sync itself does. */
-  private async olderEvents(roomId: string, from: string): Promise<Record<string, unknown> | undefined> {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const query = { dir: "b", from, to: this.since, limit: PAGE_EVENTS }
-        const answer: unknown = await this.doRequest("GET", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages`, query)
-        return isRecord(answer) ? answer : undefined
-      } catch (error) {
-        LogService.error("CatchingUpClient", `${roomId}: older events could not be read: ${error instanceof Error ? error.message : String(error)}`)
-        if (refused(error)) return undefined
-        await Bun.sleep(RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)])
+    try {
+      const result = await super.processSync(raw, emitFn)
+      this.failures = 0
+      processed.resolve(true)
+      return result
+    } catch (error) {
+      if (++this.failures < SYNC_TRIES) {
+        processed.resolve(false)
+        throw error
       }
+      LogService.error("CatchingUpClient", "A sync could not be processed again and again. Its messages are given out without the library:", error)
+      for (const [roomId, { events }] of timelines(raw)) if (Array.isArray(events)) this.unprocessed?.(roomId, events)
+      this.failures = 0
+      processed.resolve(true)
+      return undefined
     }
   }
 }

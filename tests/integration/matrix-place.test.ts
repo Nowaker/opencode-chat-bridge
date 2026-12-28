@@ -50,7 +50,7 @@ function setup() {
   const world = {
     /** The answer to a sync from this position; one without an answer waits, as with nothing new. */
     syncs: new Map<string, object>(),
-    older: (_query: URLSearchParams): Response => Response.json({ chunk: [] }),
+    older: async (_query: URLSearchParams): Promise<Response> => Response.json({ chunk: [] }),
     inbound: async (_eventId: string): Promise<Response> => Response.json({ state: "accepted", relayId: "rly_1" }),
     members: (): Response => Response.json({ joined: { [BOT]: {}, [OWNER]: {} } }),
     /** What the relay wants posted, once. */
@@ -78,7 +78,7 @@ function setup() {
       if (path.endsWith("/joined_members")) return world.members()
       if (path.endsWith("/keys/upload")) return Response.json({ one_time_key_counts: { signed_curve25519: 50 } })
       if (path.endsWith("/state/m.room.encryption/")) return Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 })
-      if (path.endsWith("/messages")) return world.older(url.searchParams)
+      if (path.endsWith("/messages")) return await world.older(url.searchParams)
       if (path.includes("/send/")) {
         world.posted.add(await request.json() as { body?: string })
         return await world.send()
@@ -233,7 +233,7 @@ test("messages a sync leaves out, because a room had more than it lists, are fet
     p3: { chunk: [message("two"), message("one")] },
   }
   const asked: string[] = []
-  world.older = (query) => {
+  world.older = async (query) => {
     asked.push(`${query.get("dir")} ${query.get("from")} ${query.get("to")}`)
     // The first try fails, as it does while the server restarts.
     return asked.length === 1 ? Response.json({ errcode: "M_UNKNOWN" }, { status: 502 }) : Response.json(pages[query.get("from") ?? ""])
@@ -242,6 +242,27 @@ test("messages a sync leaves out, because a room had more than it lists, are fet
   await world.taken.until("all six", (all) => all.length === 6)
   expect(world.taken.all).toEqual(["$one", "$two", "$three", "$four", "$five", "$six"])
   expect(asked).toEqual(["b p5 s1", "b p5 s1", "b p3 s1"])
+}, 60_000)
+
+test("while a room's gap is being read the other rooms go on, and what cannot be read is named in the room", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  const timeline = (...bodies: string[]) => ({ limited: true, prev_batch: "p", events: bodies.map((body) => message(body)) })
+  world.syncs.set("s1", { next_batch: "s2", rooms: { join: { [ROOM]: { timeline: timeline("five", "six") }, [OTHER_ROOM]: { timeline: { events: [message("elsewhere")] } } } } })
+  world.older = async () => {
+    await world.taken.until("the other room's message", (all) => all.includes("$elsewhere"))
+    return Response.json({ errcode: "M_FORBIDDEN", error: "no history for you" }, { status: 403 })
+  }
+  const first = start()
+  await world.taken.until("all that came", (all) => all.length === 3)
+  expect(world.taken.all).toEqual(["$elsewhere", "$five", "$six"])
+  expect(world.posted.all.map((post) => post.body)).toEqual([expect.stringContaining("I could not read everything that was written here")])
+  first.connector.kill("SIGTERM")
+  expect(await first.connector.exited).toBe(0)
+  const before = world.synced.all.length
+  start()
+  await world.synced.until("the next start's sync", (all) => all.length > before)
+  expect(world.synced.all.at(-1)).toBe("s2")
 }, 60_000)
 
 test("a room's messages reach the relay in the order they were written, and another room waits for none of them", async () => {

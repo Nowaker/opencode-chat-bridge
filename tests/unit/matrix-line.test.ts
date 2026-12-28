@@ -47,7 +47,7 @@ function setup() {
       relay.polled(says)
     }),
   }
-  const crypto = { decrypted: null as Record<string, unknown> | null, async decryptRoomEvent() {
+  const crypto = { decrypted: null as Record<string, unknown> | null, async decryptRoomEvent(_event: { eventId: string }) {
     if (!crypto.decrypted) throw new Error("no key")
     return { raw: crypto.decrypted }
   }, isRoomEncrypted: async () => false }
@@ -213,17 +213,37 @@ describe("after a start", () => {
   })
 })
 
-describe("a message in a line that cannot be decrypted", () => {
-  const sealed = (extra: Record<string, unknown> = {}) => ({ type: "m.room.encrypted", event_id: `$sealed${++events}`, sender: OWNER, origin_server_ts: Date.now(), content: { ciphertext: "x" }, ...extra })
+function sealed(extra: Record<string, unknown> = {}) {
+  return { type: "m.room.encrypted", event_id: `$sealed${++events}`, sender: OWNER, origin_server_ts: Date.now(), content: { ciphertext: "x" }, ...extra }
+}
 
+test("events the library did not hand out are opened here, in order, and a stranger's not at all", async () => {
+  const { said, taken, crypto, roomSync, call } = setup()
+  await roomSync.sync()
+  const reply = sealed({ content: { ciphertext: "x", "m.relates_to": { "m.in_reply_to": { event_id: "$post" } } } })
+  const [stranger, lost] = [sealed({ sender: "@stranger:example.org" }), sealed()]
+  const tried: string[] = []
+  crypto.decryptRoomEvent = async ({ eventId }) => {
+    tried.push(eventId)
+    if (eventId === lost.event_id) throw new Error("no key")
+    return { raw: { ...reply, type: "m.room.message", content: { msgtype: "m.text", body: "one" } } }
+  }
+  const thumb = { type: "m.reaction", event_id: "$thumb", sender: OWNER, origin_server_ts: Date.now(), content: { "m.relates_to": { rel_type: "m.annotation", event_id: "$post", key: "👍" } } }
+  await call("handleMissed", LINE, [stranger, reply, { type: "m.room.name", sender: OWNER, content: {} }, text("two"), lost, thumb])
+  expect(taken).toMatchObject([{ text: "one", replyToEventId: "$post" }, { text: "two" }, { text: "👍", reaction: true }])
+  expect(tried).toEqual([reply.event_id, lost.event_id, lost.event_id])
+  expect(said).toMatchObject([{ "m.relates_to": { "m.in_reply_to": { event_id: lost.event_id } }, body: expect.stringContaining("could not decrypt this message") }])
+})
+
+describe("a message in a line that cannot be decrypted", () => {
   test("goes to the relay when its key came late", async () => {
     const { said, taken, crypto, roomSync, call } = setup()
     await roomSync.sync()
     const event = sealed()
     crypto.decrypted = { ...event, type: "m.room.message", content: { msgtype: "m.text", body: "hello" } }
-    await call("handleUndecryptable", LINE, event)
+    await call("handleUndecryptable", LINE, event, 0)
     crypto.decrypted = { ...event, event_id: "$thumb", type: "m.reaction", content: { "m.relates_to": { rel_type: "m.annotation", event_id: "$post", key: "👍" } } }
-    await call("handleUndecryptable", LINE, sealed())
+    await call("handleUndecryptable", LINE, sealed(), 0)
     expect(taken).toMatchObject([{ text: "hello", eventId: event.event_id }, { text: "👍", reaction: true, replyToEventId: "$post" }])
     expect(said).toEqual([])
   })
@@ -231,13 +251,13 @@ describe("a message in a line that cannot be decrypted", () => {
   test("is reported to the owner, unless it is old, deleted, somebody else's or in another room", async () => {
     const { said, taken, roomSync, call } = setup()
     await roomSync.sync()
-    await call("handleUndecryptable", LINE, sealed({ origin_server_ts: Date.now() - 2 * 3_600_000 }))
-    await call("handleUndecryptable", LINE, sealed({ content: {} }))
-    await call("handleUndecryptable", LINE, sealed({ sender: "@stranger:example.org" }))
-    await call("handleUndecryptable", QUESTIONS, sealed())
+    await call("handleUndecryptable", LINE, sealed({ origin_server_ts: Date.now() - 2 * 3_600_000 }), 0)
+    await call("handleUndecryptable", LINE, sealed({ content: {} }), 0)
+    await call("handleUndecryptable", LINE, sealed({ sender: "@stranger:example.org" }), 0)
+    await call("handleUndecryptable", QUESTIONS, sealed(), 0)
     expect(said).toEqual([])
     const event = sealed()
-    await call("handleUndecryptable", LINE, event)
+    await call("handleUndecryptable", LINE, event, 0)
     expect(said).toMatchObject([{ roomId: LINE, msgtype: "m.text", "m.relates_to": { "m.in_reply_to": { event_id: event.event_id } } }])
     expect(said[0]?.body).toContain("could not decrypt this message")
     expect(taken).toEqual([])

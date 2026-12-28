@@ -119,7 +119,7 @@ import { fetchVoiceAudio } from "../src/relay/voice"
 import { downloadMatrixAudio, matrixAudio, matrixVoiceRequest, type MatrixAudio, type MatrixMediaClient } from "./matrix-media"
 import type { InboundRequest, InboundResponse, OutboxItem, TypingRequest } from "../src/relay/types"
 import { TypingAwareClient, TypingForwarder, type TypingFence } from "./matrix-typing"
-import { CatchingUpClient, SettledPlace } from "./matrix-place"
+import { CatchingUpClient, readGap, SettledPlace, type Gap } from "./matrix-place"
 import { inviteDecision } from "./matrix-invites"
 import { matrixHtml } from "./matrix-html"
 import { hierarchyNext, RoomSync, spaceChildren, type MatrixRoomsPort } from "./matrix-rooms"
@@ -133,6 +133,8 @@ const RELAY_SOCKET = process.env.RELAY_SOCKET || ""
 const RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000, 60_000]
 /** For how long after it was sent a message is tried. */
 const MESSAGE_LIFETIME_MS = 24 * 60 * 60_000
+/** For how long a room's messages wait for older ones that the homeserver does not give. */
+const GAP_LIFETIME_MS = 15 * 60_000
 const RELAY_OUTBOX_WAIT_MS = 8_000
 /** How long a message waits, each time it is tried, for the typing transitions before it to reach the relay. */
 const TYPING_FENCE_MS = 2_000
@@ -177,8 +179,16 @@ function sentEventId(response: { event_id?: unknown } | null | undefined): strin
   return eventId
 }
 
+/** A time as the owner reads it, such as "Dec 28, 5:31 AM". */
+function localTime(ms: number): string {
+  return new Intl.DateTimeFormat("en-US", { timeZone: config.responseTimeZone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+    .format(ms).replaceAll("\u202f", " ")
+}
+
 export class MatrixConnector extends BaseConnector<RoomSession> {
   private matrix: MatrixClient | null = null
+  /** The same client in relay mode, which skips no sync and tells of what one left out. */
+  private syncs: CatchingUpClient | null = null
   private readonly encryptedRelations = new EncryptedRelations()
   private threadIsolation: boolean
   private readonly relay: RelayClient | null = RELAY_SOCKET ? new RelayClient(RELAY_SOCKET) : null
@@ -264,9 +274,15 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
 
     const cryptoStorage = new RustSdkCryptoStorageProvider(CRYPTO_STORAGE_PATH)
-    const matrix = this.relay
-      ? new CatchingUpClient(HOMESERVER, accessToken, new SettledPlace(STATE_STORAGE_PATH, () => this.handledSoFar()), cryptoStorage)
-      : new TypingAwareClient(HOMESERVER, accessToken, new SimpleFsStorageProvider(STATE_STORAGE_PATH), cryptoStorage)
+    if (this.relay) {
+      const place = new SettledPlace(STATE_STORAGE_PATH, () => this.handledSoFar())
+      this.syncs = new CatchingUpClient(HOMESERVER, accessToken, place, cryptoStorage)
+      this.syncs.gapFound = (roomId, gap) => this.gapFound(roomId, gap)
+      this.syncs.unprocessed = (roomId, events) => {
+        void this.track(roomId, { event_id: "a sync's messages", origin_server_ts: this.syncAskedMs ?? 0 }, () => this.handleMissed(roomId, events))
+      }
+    }
+    const matrix = this.syncs ?? new TypingAwareClient(HOMESERVER, accessToken, new SimpleFsStorageProvider(STATE_STORAGE_PATH), cryptoStorage)
     this.matrix = matrix
     const botUserId = await matrix.getUserId()
     if (this.relay) this.observeTyping(matrix, this.relay, botUserId)
@@ -274,7 +290,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
     this.matrix.on("room.failed_decryption", (roomId: string, event: any, error: Error) => {
       this.log(`[CRYPTO] Failed to decrypt in ${roomId}: ${errorSummary(error)}`)
-      void this.track(roomId, event, () => this.handleUndecryptable(roomId, event))
+      const againMs = Date.now() + this.decryptAgainMs
+      void this.track(roomId, event, () => this.handleUndecryptable(roomId, event, againMs))
     })
 
     this.matrix.on("room.encrypted_event", (_roomId: string, event: any) => this.encryptedRelations.remember(event))
@@ -573,7 +590,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     if (existingSession) existingSession.lastActivity = new Date()
 
     // Check if this is a DM
-    const members = await this.patiently(`Reading who is in ${roomId}`, sentAt(event), () => this.matrix!.getJoinedRoomMembers(roomId))
+    const members = await this.patiently(`Reading who is in ${roomId}`, sentAt(event) + MESSAGE_LIFETIME_MS, () => this.matrix!.getJoinedRoomMembers(roomId))
     const isDM = members.length === 2
 
     // Extract query
@@ -694,25 +711,67 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       { roomId, sender: event.sender, eventId: event.event_id, threadRootEventId: extractThreadRootId(event) }, this.threadIsolation)
   }
 
+  /** A message or reaction in cleartext. */
+  private async handleOpened(roomId: string, event: any): Promise<void> {
+    if (event.type === "m.room.message") await this.handleRoomMessage(roomId, event)
+    if (event.type === "m.reaction") await this.handleReaction(roomId, event)
+  }
+
+  private async decrypt(roomId: string, event: any): Promise<any> {
+    return this.encryptedRelations.restore((await this.matrix!.crypto.decryptRoomEvent(new EncryptedRoomEvent(event), roomId)).raw)
+  }
+
+  /** Handles events the library did not hand out, one after the other. */
+  private async handleMissed(roomId: string, events: readonly any[]): Promise<void> {
+    const againMs = Date.now() + this.decryptAgainMs
+    for (const event of events) {
+      if (!this.isUserAllowedQuietly(event?.sender)) continue
+      await this.attempt(roomId, event, async () => {
+        if (event.type !== "m.room.encrypted") return await this.handleOpened(roomId, event)
+        this.encryptedRelations.remember(event)
+        const opened = await this.decrypt(roomId, event).catch((err) => this.log(`[CRYPTO] Failed to decrypt in ${roomId}: ${errorSummary(err)}`))
+        await (opened ? this.handleOpened(roomId, opened) : this.handleUndecryptable(roomId, event, againMs))
+      })
+    }
+  }
+
+  /** Has what a sync left out of a room handed over before the events the sync has. Only this room waits for it. */
+  private gapFound(roomId: string, gap: Gap): void {
+    const sinceMs = this.syncAskedMs
+    const { handedOut } = this.syncs!
+    void this.track(roomId, { event_id: "older messages", origin_server_ts: sinceMs ?? 0 }, async () => {
+      // The keys to these messages come with the same sync. One that failed comes again, and its gap with it.
+      if (!(await handedOut)) return
+      await this.relayRoomsRead(roomId)
+      if (!this.isChannelAllowedQuietly(roomId) || IGNORE_ROOMS.has(roomId)) return
+      const untilMs = Date.now() + GAP_LIFETIME_MS
+      const { events, whole } = await readGap(this.matrix!, roomId, gap, (request) => this.patiently(`Reading older messages of ${roomId}`, untilMs, request))
+      await this.handleMissed(roomId, events)
+      if (whole) return
+      this.logError(`Not all older messages of ${roomId} could be read, only ${events.length}`)
+      const since = sinceMs === undefined ? "while I was off" : `after ${localTime(sinceMs)}`
+      const next = events[0] ?? gap.next
+      await this.tell(roomId, `gap-${gap.from ?? gap.to}`, `⚠ I could not read everything that was written here ${since}${next ? ` and before ${localTime(sentAt(next))}` : ""}, so some of it was not passed on. If something in it is still open, please write it again.`)
+    })
+  }
+
   /** In a line, a message that cannot be decrypted is tried once more, and then the owner is told. */
-  private async handleUndecryptable(roomId: string, event: any): Promise<void> {
+  private async handleUndecryptable(roomId: string, event: any, againMs: number): Promise<void> {
     // A deleted message has no ciphertext left.
     if (typeof event?.content?.ciphertext !== "string" || Date.now() - event.origin_server_ts > UNDECRYPTABLE_MAX_AGE_MS) return
     await this.relayRoomsRead(roomId)
     if (!this.roomSync?.isLine(roomId) || event.sender === await this.matrix!.getUserId() || !this.isUserAllowed(event.sender)) return
-    await pause(this.decryptAgainMs, this.ending.signal)
+    await pause(Math.max(0, againMs - Date.now()), this.ending.signal)
     if (this.stopping) throw new LeftForNextStart()
-    let decrypted: any
+    let opened: any
     try {
-      decrypted = (await this.matrix!.crypto.decryptRoomEvent(new EncryptedRoomEvent(event), roomId)).raw
+      opened = await this.decrypt(roomId, event)
     } catch (err) {
       this.logError(`[CRYPTO] ${event.event_id} still not decrypted: ${errorSummary(err)}`)
       await this.notDelivered(this.contextOf(roomId, event), event, "⚠ I could not decrypt this message, so the session did not get it. Send it again.")
       return
     }
-    const restored = this.encryptedRelations.restore(decrypted)
-    if (restored.type === "m.room.message") await this.handleRoomMessage(roomId, restored)
-    if (restored.type === "m.reaction") await this.handleReaction(roomId, restored)
+    await this.handleOpened(roomId, opened)
   }
 
   /**
@@ -738,7 +797,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private async tell(roomId: string, id: string, text: string, relation?: object): Promise<void> {
     const msgtype = this.roomSync?.isLine(roomId) ? "m.text" : "m.notice"
     try {
-      await this.patiently(`Telling ${roomId}`, Date.now(), () => this.sendLine(roomId, id, msgtype, text, relation))
+      await this.patiently(`Telling ${roomId}`, Date.now() + MESSAGE_LIFETIME_MS, () => this.sendLine(roomId, id, msgtype, text, relation))
     } catch (err) {
       if (err instanceof LeftForNextStart) throw err
       this.logError(`Nobody in ${roomId} was told: ${text}`)
@@ -750,11 +809,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     return this.sendRelayEvent({ roomId, txnId: id }, "m.room.message", content)
   }
 
-  /** Makes a request until it goes through, for as long as what was sent at `sentMs` is worth it. */
-  private patiently<T>(what: string, sentMs: number, request: () => Promise<T>, waiting?: () => Promise<void>): Promise<T> {
+  /** Makes a request until it goes through; see `Patience`. */
+  private patiently<T>(what: string, untilMs: number, request: () => Promise<T>, waiting?: () => Promise<void>): Promise<T> {
     return patiently(request, {
-      delaysMs: this.retryDelaysMs, untilMs: sentMs + MESSAGE_LIFETIME_MS, ending: this.ending.signal, waiting,
-      failed: (summary) => this.logError(`${what} failed: ${summary}`),
+      delaysMs: this.retryDelaysMs, untilMs, ending: this.ending.signal, waiting, failed: (summary) => this.logError(`${what} failed: ${summary}`),
     })
   }
 
@@ -989,7 +1047,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         return client.crypto.decryptMedia(file)
       },
     }
-    const download = () => this.patiently(`Downloading ${event.event_id}`, sentAt(event), () => downloadMatrixAudio(media, audio.source))
+    const download = () => this.patiently(`Downloading ${event.event_id}`, sentAt(event) + MESSAGE_LIFETIME_MS, () => downloadMatrixAudio(media, audio.source))
     const bytes = await fetchVoiceAudio({ log: (line) => this.log(line), warn: (text) => this.notDelivered(context, event, text) }, audio.declaredBytes, download)
     if (bytes) await this.handOver(context, event, () => this.relay!.voice(matrixVoiceRequest(context, event, audio, Date.now()), bytes))
   }
@@ -1010,7 +1068,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
    * lost answer is no second prompt.
    */
   private async handOver(context: MatrixEventContext, event: any, give: () => Promise<InboundResponse>): Promise<void> {
-    const result = await this.patiently(`[RELAY] handing over [${context.sessionId}]`, sentAt(event), give, async () => {
+    const result = await this.patiently(`[RELAY] handing over [${context.sessionId}]`, sentAt(event) + MESSAGE_LIFETIME_MS, give, async () => {
       const text = "⏳ The relay can't be reached right now. This and whatever you write after it waits here and goes on by itself, so there is no need to write it again."
       await this.sendLine(context.roomId, `waiting-${context.eventId}`, "m.notice", text, this.relationTo(context, event))
         .catch((err) => this.logError(`Nobody in ${context.roomId} was told about the wait:`, err))
