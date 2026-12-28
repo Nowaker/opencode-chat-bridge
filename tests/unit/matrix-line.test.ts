@@ -3,7 +3,7 @@ import { MatrixConnector } from "../../connectors/matrix"
 import { RoomSync, type MatrixRoomsPort } from "../../connectors/matrix-rooms"
 import type { SyncObserver } from "../../connectors/matrix-typing"
 import { RelayClient, RelayError } from "../../src/relay/client"
-import type { InboundRequest, OutboxResponse, RoomsResponse, VoiceRequest } from "../../src/relay/types"
+import type { InboundRequest, InboundResponse, OutboxResponse, RoomsResponse, VoiceRequest } from "../../src/relay/types"
 
 const BOT = "@bot:example.org"
 const OWNER = "@owner:example.org"
@@ -34,7 +34,7 @@ function setup() {
       if (relay.down) throw new RelayError("relay /v1/rooms: refused")
       return structuredClone(REGISTRY)
     },
-    async inbound(request: InboundRequest) {
+    async inbound(request: InboundRequest): Promise<InboundResponse> {
       await relay.busy
       if (relay.refusal) throw relay.refusal
       taken.push(request)
@@ -173,6 +173,20 @@ describe("what the relay does not take", () => {
     expect(taken.map((request) => request.text)).toEqual(["and this"])
     expect(said).toHaveLength(1)
     expect(said[0]?.body).toContain("I can't tell whether this was passed on")
+  })
+
+  test("is named with the relay's own reason, once, and what it only ignores is not", async () => {
+    const { said, relay, arrive } = setup()
+    let tries = 0
+    const answers: InboundResponse[] = [{ state: "rejected", reason: "route disabled" }, { state: "ignored", reason: "reply in a thread the relay does not serve" }, { state: "duplicate", relayId: "rly_1" }]
+    const refused = text("!oc hello")
+    relay.inbound = async () => answers[tries++] ?? { state: "accepted", relayId: "rly_2" }
+    for (const event of [refused, text("!oc and this"), text("!oc again")]) await arrive(MAIN, event)
+    expect(tries).toBe(3)
+    expect(said).toEqual([{
+      roomId: MAIN, msgtype: "m.notice", "m.relates_to": expect.objectContaining({ rel_type: "m.thread", event_id: refused.event_id }),
+      body: "⚠ This was refused, so nothing of it was passed on: route disabled",
+    }])
   })
 
   test("is answered under the post when it is a reaction, since no thread can begin at one", async () => {

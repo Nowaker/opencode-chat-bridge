@@ -5,6 +5,7 @@
 import type {
   InboundRequest,
   InboundResponse,
+  InboundState,
   OutboxResponse,
   RelayRoute,
   RoomClaimRequest,
@@ -39,6 +40,14 @@ export class RelayError extends Error {
   }
 }
 
+const INBOUND_STATES = new Set<unknown>(["accepted", "duplicate", "ignored", "rejected"] satisfies InboundState[])
+
+/** What the relay says became of a message, unless its answer says nothing of the kind. */
+function readable(path: string, answer: InboundResponse | null): InboundResponse {
+  if (!INBOUND_STATES.has(answer?.state) || answer === null) throw new RelayError(`relay ${path}: an answer that cannot be read`, 200, true)
+  return answer
+}
+
 export class RelayClient {
   constructor(private readonly socketPath: string, private readonly fetchImpl: typeof fetch = fetch) {}
 
@@ -67,16 +76,16 @@ export class RelayClient {
     return payload
   }
 
-  inbound(request: InboundRequest): Promise<InboundResponse> {
-    return this.call("POST", "/v1/inbound", request, 15_000)
+  async inbound(request: InboundRequest): Promise<InboundResponse> {
+    return readable("/v1/inbound", await this.call<InboundResponse | null>("POST", "/v1/inbound", request, 15_000))
   }
 
   /** A voice note: the relay answers once it has the audio, and transcribes it afterwards. */
-  voice(request: VoiceRequest, audio: Uint8Array<ArrayBuffer>): Promise<InboundResponse> {
+  async voice(request: VoiceRequest, audio: Uint8Array<ArrayBuffer>): Promise<InboundResponse> {
     const form = new FormData()
     form.set("meta", JSON.stringify(request))
     form.set("audio", new Blob([audio], { type: request.mimeType }), "voice")
-    return this.send("POST", "/v1/voice", { body: form }, 60_000)
+    return readable("/v1/voice", await this.send<InboundResponse | null>("POST", "/v1/voice", { body: form }, 60_000))
   }
 
   /**

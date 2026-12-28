@@ -44,7 +44,7 @@ export type FailureKind = "away" | "refused" | "failed"
 export function failureKind(error: unknown): FailureKind {
   const status = statusOf(error)
   if (status === 429 || (status !== undefined && status > 501 && status < 505)) return "away"
-  if (status !== undefined) return status < 500 ? "refused" : "failed"
+  if (status !== undefined) return status >= 400 && status < 500 ? "refused" : "failed"
   return error instanceof RelayError || codeOf(error) !== undefined ? "away" : "failed"
 }
 

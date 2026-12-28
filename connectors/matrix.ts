@@ -150,6 +150,7 @@ const ROOM_SYNC_MS = 30_000
 const STOP_WAIT_MS = 10_000
 /** What the owner reads when a message may have reached the relay, or not. */
 const UNKNOWN = "⚠ An error came up here, so I can't tell whether this was passed on. Please check before you write it again."
+const refusedText = (reason: string) => `⚠ This was refused, so nothing of it was passed on: ${reason}`
 /** What a line's session cannot be given, by message type. */
 const LINE_ATTACHMENTS: Record<string, string> = {
   "m.image": "Pictures", "m.video": "Videos", "m.file": "Files", "m.location": "Locations",
@@ -1005,9 +1006,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       else this.logError(`Failed to handle ${event.event_id}:`, err)
       if (!this.relay || !this.isChannelAllowedQuietly(roomId) || !this.isUserAllowedQuietly(event.sender)) return
       if (err instanceof TooLate && this.tooLate(roomId, event)) return
-      await this.notDelivered(this.contextOf(roomId, event), event, failureKind(err) === "refused"
-        ? `⚠ This was refused, so nothing of it was passed on: ${errorSummary(err)}`
-        : UNKNOWN)
+      await this.notDelivered(this.contextOf(roomId, event), event, failureKind(err) === "refused" ? refusedText(errorSummary(err)) : UNKNOWN)
     }
   }
 
@@ -1145,6 +1144,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
     const detail = [result.relayId, result.reason].filter(Boolean).join(": ")
     this.log(`[RELAY] ${result.state}${detail ? ` ${detail}` : ""} [${context.sessionId}]`)
+    if (result.state === "rejected") await this.notDelivered(context, event, mayHaveArrived ? UNKNOWN : refusedText(result.reason || "the relay gave no reason"))
   }
 
   private async runRelayOutbox(): Promise<void> {
