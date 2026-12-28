@@ -348,6 +348,79 @@ describe("what gets older than a day while it waits", () => {
   })
 })
 
+describe("what its author takes back while it waits", () => {
+  const redaction = (redacts: unknown, sender = OWNER) => ({ type: "m.room.redaction", event_id: "$gone", sender, redacts, content: {} })
+  /** A relay that is away for these messages' first tries, in which `meanwhile` happens. */
+  function waiting(meanwhile: (world: ReturnType<typeof setup>) => void, reason = new RelayError("relay /v1/inbound: refused")) {
+    const world = setup()
+    const take = world.relay.inbound
+    let tries = 0
+    world.relay.inbound = async (request) => {
+      if (++tries > 1) return await take(request)
+      meanwhile(world)
+      throw reason
+    }
+    return world
+  }
+
+  test("is not handed over any more, nor is an edit of it, and what comes after it goes on", async () => {
+    const message = text("!oc do it")
+    const edit = text("* !oc do it now", { "m.new_content": { msgtype: "m.text", body: "!oc do it now" }, "m.relates_to": { rel_type: "m.replace", event_id: message.event_id } })
+    for (const event of [redaction(message.event_id), { ...redaction(undefined), content: { redacts: message.event_id } }]) {
+      const { said, taken, arrive } = waiting(({ call }) => call("noteRedaction", event))
+      await Promise.all([arrive(MAIN, message), arrive(MAIN, edit), arrive(MAIN, text("!oc and this"))])
+      expect(taken.map((request) => request.text)).toEqual(["and this"])
+      expect(said).toEqual([])
+    }
+  })
+
+  test("is handed over when somebody else removed it, or something else was removed", async () => {
+    const message = text("!oc do it")
+    const { taken, arrive } = waiting(({ call }) => {
+      void call("noteRedaction", redaction(message.event_id, "@admin:example.org"))
+      void call("noteRedaction", redaction("$other"))
+      void call("noteRedaction", redaction(undefined))
+    })
+    await arrive(MAIN, message)
+    expect(taken.map((request) => request.text)).toEqual(["do it"])
+  })
+
+  test("may have reached the relay before, which the room hears", async () => {
+    const message = text("!oc do it")
+    const { said, taken, arrive } = waiting(({ call }) => call("noteRedaction", redaction(message.event_id)), new RelayError("relay /v1/inbound: timed out", undefined, true))
+    await arrive(MAIN, message)
+    expect(taken).toEqual([])
+    expect(said.map(({ body }) => body)).toEqual(["⚠ You deleted a message that may have been passed on just before."])
+  })
+
+  test("is not counted among what came too late", async () => {
+    const old = { ...text("!oc do it"), origin_server_ts: Date.now() - 50 * 3_600_000 }
+    const { said, relay, call, arrive } = setup()
+    let free = () => {}
+    relay.busy = new Promise((resolve) => { free = resolve })
+    void arrive(MAIN, text("!oc before it"))
+    void arrive(MAIN, old)
+    void call("noteRedaction", redaction(old.event_id))
+    free()
+    await call("handledSoFar")
+    expect(said).toEqual([])
+  })
+
+  test("is remembered only while something waits, and not when the bot takes back a mark of its own", async () => {
+    const { connector, call, arrive } = setup()
+    const known = () => Reflect.get(connector, "takenBack").size
+    void call("noteRedaction", redaction("$before"))
+    expect(known()).toBe(0)
+    const done = arrive(MAIN, text("!oc do it"))
+    void call("noteRedaction", redaction("$mark", BOT))
+    expect(known()).toBe(0)
+    void call("noteRedaction", redaction("$other"))
+    expect(known()).toBe(1)
+    await done
+    expect(known()).toBe(0)
+  })
+})
+
 describe("after a start", () => {
   test("messages from the relay's rooms wait until those are known, and keep their order", async () => {
     const { taken, relay, roomSync, call } = setup()

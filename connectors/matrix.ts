@@ -171,6 +171,9 @@ interface RoomSession extends BaseSession {
 // Matrix Connector
 // =============================================================================
 
+/** The author of a message deleted it before the relay had it. */
+class TakenBack extends Error {}
+
 /** A relay item with nothing to ask of the homeserver, now or later. */
 class NothingToSend extends Error {}
 
@@ -219,6 +222,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   /** Events whose handler is not done, so the relay may not have them; `done` is false for one left for the next start; `typing` is what came before one that has to wait its turn. */
   private readonly underway = new Map<object, { sentMs: number; done: Promise<boolean>; typing?: TypingFence }>()
   private maxUnderway = MAX_UNDERWAY
+  /** What was deleted while something waits: who deleted it, and which event. */
+  private readonly takenBack = new Set<string>()
   /** Whether all of them so far are done, as soon as that is known. */
   private allSoFar: Promise<boolean> = Promise.resolve(true)
   /** Relay mode: the last of them in each room, which the next one there waits for. */
@@ -306,6 +311,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       this.syncs.gapFound = (roomId, gap) => this.gapFound(roomId, gap)
       this.syncs.unprocessed = (roomId, events) => {
         void this.track(roomId, { event_id: "a sync's messages", origin_server_ts: this.syncAskedMs ?? 0 }, () => this.handleMissed(roomId, events))
+        for (const event of events) this.noteRedaction(event)
       }
     }
     const matrix = this.syncs ?? new TypingAwareClient(HOMESERVER, accessToken, new SimpleFsStorageProvider(STATE_STORAGE_PATH), cryptoStorage)
@@ -329,6 +335,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     // Reactions answer the relay's question posts; only relay mode has any.
     this.matrix.on("room.event", (roomId: string, received: any) => {
       if (received?.type === "m.room.member") void this.roomSync?.memberEvent(roomId, received)
+      this.noteRedaction(received)
       if (!this.relay || received?.type !== "m.reaction") return
       const event = this.encryptedRelations.restore(received)
       void this.track(roomId, event, () => this.handleReaction(roomId, event))
@@ -990,6 +997,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const done: Promise<boolean> = this.inTurn(before, () => this.attempt(roomId, event, handle)).then((settled) => {
       if (!settled) return false
       this.underway.delete(event)
+      if (this.underway.size === 0) this.takenBack.clear()
       if (this.lastInRoom.get(roomId) === done) this.lastInRoom.delete(roomId)
       return true
     })
@@ -998,6 +1006,19 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const soFar = this.allSoFar
     this.allSoFar = done.then(async (settled) => await soFar && settled)
     return done
+  }
+
+  /** Remembers a deletion for what waits; it does not wait its own turn, which would come too late. */
+  private noteRedaction(event: any): void {
+    if (event?.type !== "m.room.redaction" || this.underway.size === 0 || !this.isUserAllowedQuietly(event.sender)) return
+    // Where it stands depends on the room's version.
+    const eventId = event.redacts ?? event.content?.redacts
+    if (typeof eventId === "string") this.takenBack.add(`${event.sender} ${eventId}`)
+  }
+
+  /** Whether its author deleted this event, or the one it edits. */
+  private isTakenBack(event: any): boolean {
+    return [event.event_id, extractReplacedEventId(event)].some((eventId) => eventId && this.takenBack.has(`${event.sender} ${eventId}`))
   }
 
   /** Waits until fewer messages wait than may, so that a relay that is away for long costs no more memory than that. */
@@ -1024,9 +1045,11 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   /** Handles an event. One that fails would fail again on every start, so it is passed over, and whoever wrote it is told. */
   private async attempt(roomId: string, event: any, handle: () => Promise<void>): Promise<void> {
     try {
+      if (this.isTakenBack(event)) throw new TakenBack()
       await handle()
     } catch (err) {
       if (err instanceof LeftForNextStart) throw err
+      if (err instanceof TakenBack) return this.log(`${event.event_id} was deleted before the relay had it`)
       if (err instanceof TooLate) this.log(`${event.event_id} got too old`)
       else this.logError(`Failed to handle ${event.event_id}:`, err)
       if (!this.relay || !this.isChannelAllowedQuietly(roomId) || !this.isUserAllowedQuietly(event.sender)) return
@@ -1159,12 +1182,16 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     let result: InboundResponse
     try {
       result = await this.patiently(`[RELAY] handing over [${context.sessionId}]`, sentAt(event) + MESSAGE_LIFETIME_MS, attempt, {
-        before: async () => { await typing?.passed(TYPING_FENCE_MS) }, waiting,
+        waiting,
+        before: async () => {
+          await typing?.passed(TYPING_FENCE_MS)
+          if (this.isTakenBack(event)) throw new TakenBack()
+        },
       })
     } catch (err) {
       if (err instanceof LeftForNextStart || !mayHaveArrived) throw err
       this.logError(`[RELAY] nobody knows whether ${context.eventId} was taken:`, err)
-      return await this.notDelivered(context, event, UNKNOWN)
+      return await this.notDelivered(context, event, err instanceof TakenBack ? "⚠ You deleted a message that may have been passed on just before." : UNKNOWN)
     }
     const detail = [result.relayId, result.reason].filter(Boolean).join(": ")
     this.log(`[RELAY] ${result.state}${detail ? ` ${detail}` : ""} [${context.sessionId}]`)

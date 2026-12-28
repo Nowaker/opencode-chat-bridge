@@ -332,6 +332,22 @@ test("a room's messages reach the relay in the order they were written, and anot
   expect(world.taken.all.filter((id) => id !== "$elsewhere")).toEqual(["$do it", "$do it", "$no, don't", "$later"])
 }, 60_000)
 
+test("a message that is deleted while the relay is away is not carried out when the relay is back", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  world.syncs.set("s1", sync("s2", { events: [message("do it")] }))
+  world.syncs.set("s2", sync("s3", { events: [{ type: "m.room.redaction", event_id: "$gone", sender: OWNER, origin_server_ts: Date.now(), redacts: "$do it", content: { redacts: "$do it" } }, message("something else")] }))
+  world.inbound = async (eventId) => {
+    if (eventId !== "$do it") return Response.json({ state: "accepted", relayId: "rly_1" })
+    await world.synced.until("the sync with the deletion", (all) => all.includes("s3"))
+    return Response.json({ error: "starting" }, { status: 503 })
+  }
+  start()
+  await world.taken.until("the next message", (all) => all.includes("$something else"))
+  expect(world.taken.all).toEqual(["$do it", "$something else"])
+  expect(world.posted.all).toEqual([])
+}, 60_000)
+
 test("an event whose handling fails is passed over: the room hears of it, and no start trips over it again", async () => {
   const { world, start } = setup()
   world.syncs.set("", sync("s1"))
