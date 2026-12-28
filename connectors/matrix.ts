@@ -118,6 +118,7 @@ import { fetchVoiceAudio, forwardVoice } from "../src/relay/voice"
 import { downloadMatrixAudio, matrixAudio, matrixVoiceRequest, type MatrixAudio, type MatrixMediaClient } from "./matrix-media"
 import type { InboundRequest, OutboxItem, TypingRequest } from "../src/relay/types"
 import { TypingAwareClient, TypingForwarder } from "./matrix-typing"
+import { CatchingUpClient, SettledPlace } from "./matrix-place"
 import { inviteDecision } from "./matrix-invites"
 import { matrixHtml } from "./matrix-html"
 import { hierarchyNext, RoomSync, spaceChildren, type MatrixRoomsPort } from "./matrix-rooms"
@@ -137,6 +138,8 @@ const TYPING_TIMEOUT_MS = 30_000
 const TYPING_REFRESH_MS = 20_000
 /** How often the relay's room registry is read again; invites and membership events also trigger it. */
 const ROOM_SYNC_MS = 30_000
+/** How long a stop waits for what is in hand. launchd kills a service 20 s after it told it to stop. */
+const STOP_WAIT_MS = 10_000
 /** An older message this device cannot decrypt came before its keys, and was dealt with by the device it replaced. */
 const UNDECRYPTABLE_MAX_AGE_MS = 60 * 60_000
 /** What a line's session cannot be given, by message type. */
@@ -160,6 +163,9 @@ interface RoomSession extends BaseSession {
 /** A relay item with nothing to ask of the homeserver, now or later. */
 class NothingToSend extends Error {}
 
+/** The connector stops before the relay has this event: the next start gets it again. */
+class LeftForNextStart extends Error {}
+
 function sentEventId(response: { event_id?: unknown } | null | undefined): string {
   const eventId = response?.event_id
   if (typeof eventId !== "string" || !eventId) throw new Error("the homeserver answered without an event id")
@@ -178,8 +184,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private readonly runId = crypto.randomUUID()
   /** When the last sync that was processed had been asked for: every event the homeserver had by then has reached its handler. */
   private syncAskedMs: number | undefined
-  /** Events whose handler is not done, so the relay may not have them, by when they were sent. */
-  private readonly underway = new Map<object, number>()
+  /** Events whose handler is not done, so the relay may not have them; `done` is false for one left for the next start. */
+  private readonly underway = new Map<object, { sentMs: number; done: Promise<boolean> }>()
+  /** The relay's posts being sent right now. */
+  private posting: Promise<void> = Promise.resolve()
   private inboundDelaysMs = RELAY_INBOUND_DELAYS_MS
   private roomSync: RoomSync | null = null
   /** The wait before a message that could not be decrypted is tried once more: its key may have come late. */
@@ -246,10 +254,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       process.exit(1)
     }
 
-    const stateStorage = new SimpleFsStorageProvider(STATE_STORAGE_PATH)
     const cryptoStorage = new RustSdkCryptoStorageProvider(CRYPTO_STORAGE_PATH)
-
-    const matrix = new TypingAwareClient(HOMESERVER, accessToken, stateStorage, cryptoStorage)
+    const matrix = this.relay
+      ? new CatchingUpClient(HOMESERVER, accessToken, new SettledPlace(STATE_STORAGE_PATH, () => this.handledSoFar()), cryptoStorage)
+      : new TypingAwareClient(HOMESERVER, accessToken, new SimpleFsStorageProvider(STATE_STORAGE_PATH), cryptoStorage)
     this.matrix = matrix
     const botUserId = await matrix.getUserId()
     if (this.relay) this.observeTyping(matrix, this.relay, botUserId)
@@ -292,6 +300,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     await this.updateTyping([])
     await this.disconnectAllSessions()
     if (this.matrix) this.matrix.stop()
+    // What takes longer than this comes again: a message to the next start, a post from the relay.
+    await Promise.race([Promise.allSettled([this.handledSoFar(), this.posting]), Bun.sleep(STOP_WAIT_MS)])
     this.log("Stopped.")
   }
 
@@ -670,7 +680,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     await this.relayRoomsRead(roomId)
     if (!this.roomSync?.isLine(roomId) || event.sender === await this.matrix!.getUserId() || !this.isUserAllowed(event.sender)) return
     await Bun.sleep(this.decryptAgainMs)
-    if (this.stopping) return
+    if (this.stopping) throw new LeftForNextStart()
     let decrypted: any
     try {
       decrypted = (await this.matrix!.crypto.decryptRoomEvent(new EncryptedRoomEvent(event), roomId)).raw
@@ -685,9 +695,11 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   /**
    * Tells the owner that something they wrote went nowhere: a notice in its
    * thread. In a line it is an ordinary message, so that it rings, and a Reply
-   * instead of a new thread, so that it shows in the room itself.
+   * instead of a new thread, so that it shows in the room itself. A connector
+   * that is stopping gives nothing up: the next start tries again.
    */
   private async notDelivered(context: MatrixEventContext, event: unknown, text: string): Promise<void> {
+    if (this.stopping) throw new LeftForNextStart()
     if (!this.roomSync?.isLine(context.roomId)) return await this.sendNoticeReply(context, text)
     try {
       await this.matrix!.sendMessage(context.roomId, {
@@ -829,19 +841,30 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
   }
 
-  private async track(event: any, handled: Promise<void>): Promise<void> {
-    this.underway.set(event, event.origin_server_ts)
-    try {
-      await handled
-    } finally {
-      this.underway.delete(event)
-    }
+  /** Keeps an event in hand until its handler is done. One left for the next start stays, so no place behind it is stored. */
+  private track(event: any, handled: Promise<void>): Promise<boolean> {
+    const done = handled.then(() => true, (err) => {
+      if (err instanceof LeftForNextStart) return false
+      // It would fail again on every start, so it counts as done.
+      this.logError(`Failed to handle ${event.event_id}:`, err)
+      return true
+    }).then((settled) => {
+      if (settled) this.underway.delete(event)
+      return settled
+    })
+    this.underway.set(event, { sentMs: event.origin_server_ts, done })
+    return done
+  }
+
+  /** Whether everything handed out so far is done, as soon as that is known. */
+  private async handledSoFar(): Promise<boolean> {
+    return (await Promise.all(Array.from(this.underway.values(), ({ done }) => done))).every(Boolean)
   }
 
   /** The relay has everything that was sent or typed before this; undefined until the first sync. */
   private syncedMs(): number | undefined {
     if (this.syncAskedMs === undefined) return undefined
-    return Math.min(this.syncAskedMs, this.typingForwarder?.oldestMs() ?? Infinity, ...this.underway.values())
+    return Math.min(this.syncAskedMs, this.typingForwarder?.oldestMs() ?? Infinity, ...Array.from(this.underway.values(), ({ sentMs }) => sentMs))
   }
 
   private async logRelayHealth(): Promise<void> {
@@ -938,10 +961,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           lastError = ""
         }
         await this.updateTyping(batch.typingRooms)
-        for (const item of batch.items) {
-          if (this.stopping) return
-          await this.deliverRelayItem(item)
-        }
+        this.posting = this.deliverRelayItems(batch.items)
+        await this.posting
       } catch (err) {
         const message = errorSummary(err)
         if (message !== lastError) this.logError(`[RELAY] outbox unavailable: ${message}`)
@@ -949,6 +970,11 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         await Bun.sleep(5_000)
       }
     }
+  }
+
+  /** Also while stopping: the relay counts what it handed out as on its way, and offers the rest again only after its lease. */
+  private async deliverRelayItems(items: readonly OutboxItem[]): Promise<void> {
+    for (const item of items) await this.deliverRelayItem(item)
   }
 
   private async deliverRelayItem(item: OutboxItem): Promise<void> {

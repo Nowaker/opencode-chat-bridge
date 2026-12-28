@@ -1,0 +1,236 @@
+import { afterEach, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { OutboxItem } from "../../src/relay/types"
+
+const BOT = "@bot:example.org"
+const OWNER = "@owner:example.org"
+const ROOM = "!main:example.org"
+
+const cleanup: Array<() => unknown> = []
+afterEach(async () => { for (const undo of cleanup.splice(0).reverse()) await undo() })
+
+/** What happened, in order. */
+class Seen<T> {
+  readonly all: T[] = []
+  private wake = Promise.withResolvers<void>()
+
+  add(item: T): void {
+    this.all.push(item)
+    this.wake.resolve()
+    this.wake = Promise.withResolvers<void>()
+  }
+
+  async until(what: string, there: (all: readonly T[]) => boolean): Promise<void> {
+    const late = Promise.withResolvers<never>()
+    const timer = setTimeout(() => late.reject(new Error(`waited for ${what}, saw ${JSON.stringify(this.all)}`)), 20_000)
+    try {
+      while (!there(this.all)) await Promise.race([this.wake.promise, late.promise])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}
+
+let events = 0
+function message(body: string) {
+  return { type: "m.room.message", event_id: `$${body}`, sender: OWNER, origin_server_ts: Date.now() + ++events, content: { msgtype: "m.text", body: `!oc ${body}` } }
+}
+
+function sync(next: string, timeline?: object) {
+  return { next_batch: next, ...(timeline ? { rooms: { join: { [ROOM]: { timeline } } } } : {}) }
+}
+
+/** A homeserver and a relay that answer what the test says, and the real connector between them. */
+function setup() {
+  const box = mkdtempSync(join(tmpdir(), "matrix-place-"))
+  cleanup.push(() => rmSync(box, { recursive: true, force: true }))
+  const world = {
+    /** The answer to a sync from this position; one without an answer waits, as with nothing new. */
+    syncs: new Map<string, object>(),
+    older: (_query: URLSearchParams): Response => Response.json({ chunk: [] }),
+    inbound: async (): Promise<Response> => Response.json({ state: "accepted", relayId: "rly_1" }),
+    members: (): object => ({ joined: { [BOT]: {}, [OWNER]: {} } }),
+    /** What the relay wants posted, once. */
+    outbox: [] as OutboxItem[],
+    send: async (): Promise<Response> => Response.json({ event_id: "$posted" }),
+    acknowledged: [] as string[],
+    /** The position each sync started from, "" for the very first. */
+    synced: new Seen<string>(),
+    /** The messages the relay was given. */
+    taken: new Seen<string>(),
+    /** What the connector wrote into the room. */
+    posted: new Seen<{ body?: string }>(),
+  }
+  const idle = () => new Promise<Response>(() => {})
+  const homeserver = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      const url = new URL(request.url)
+      const path = decodeURIComponent(url.pathname)
+      if (path.endsWith("/account/whoami")) return Response.json({ user_id: BOT, device_id: "DEVICE" })
+      if (path.endsWith("/joined_rooms")) return Response.json({ joined_rooms: [ROOM] })
+      if (path.endsWith("/joined_members")) return Response.json(world.members())
+      if (path.endsWith("/keys/upload")) return Response.json({ one_time_key_counts: { signed_curve25519: 50 } })
+      if (path.endsWith("/state/m.room.encryption/")) return Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 })
+      if (path.endsWith("/messages")) return world.older(url.searchParams)
+      if (path.includes("/send/")) {
+        world.posted.add(await request.json() as { body?: string })
+        return await world.send()
+      }
+      if (!path.endsWith("/sync")) return Response.json({})
+      const since = url.searchParams.get("since") ?? ""
+      world.synced.add(since)
+      const answer = world.syncs.get(since)
+      return answer ? Response.json(answer) : await idle()
+    },
+  })
+  cleanup.push(() => homeserver.stop(true))
+  const socket = join(box, "relay.sock")
+  const relay = Bun.serve({
+    unix: socket,
+    async fetch(request, server) {
+      server.timeout(request, 0)
+      const { pathname } = new URL(request.url)
+      if (pathname === "/v1/rooms") return Response.json({ owners: [OWNER], space: null, spaceChildren: [], wanted: [], named: false, rooms: [] })
+      if (pathname === "/v1/outbox") return world.outbox.length ? Response.json({ items: world.outbox.splice(0), typingRooms: [] }) : await idle()
+      if (pathname === "/v1/outbox/ack") world.acknowledged.push((await request.json() as { outboxId: string }).outboxId)
+      if (pathname !== "/v1/inbound") return Response.json({})
+      const { eventId } = await request.json() as { eventId: string }
+      world.taken.add(eventId)
+      return await world.inbound()
+    },
+  })
+  cleanup.push(() => relay.stop(true))
+
+  const start = () => {
+    const connector = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../../connectors/matrix.ts")], {
+      cwd: box,
+      env: {
+        PATH: process.env.PATH, HOME: box, MATRIX_STORAGE_PATH: join(box, "store"), MATRIX_ACCESS_TOKEN: "synthetic", MATRIX_HOMESERVER: homeserver.url.origin,
+        MATRIX_ALLOWED_USERS: OWNER, MATRIX_ALLOWED_ROOMS: ROOM, RELAY_SOCKET: socket,
+      },
+      stdout: "pipe", stderr: "inherit",
+    })
+    cleanup.push(async () => { connector.kill("SIGKILL"); await connector.exited })
+    const said = new Seen<string>()
+    const text = new TextDecoder()
+    void connector.stdout.pipeTo(new WritableStream({ write: (part) => said.add(text.decode(part, { stream: true })) }))
+    const says = (text: string) => said.until(text, (all) => all.join("").includes(text))
+    return { connector, says, output: () => said.all.join("") }
+  }
+  return { world, start }
+}
+
+test("a message still on its way when the connector dies is handed over by the next one", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  world.syncs.set("s1", sync("s2", { events: [message("hello")] }))
+  world.inbound = () => new Promise(() => {})
+  const { connector } = start()
+  await world.taken.until("the message", (all) => all.length === 1)
+  await world.synced.until("the sync after it", (all) => all.includes("s2"))
+  connector.kill("SIGKILL")
+  await connector.exited
+
+  world.inbound = async () => Response.json({ state: "accepted", relayId: "rly_1" })
+  start()
+  await world.taken.until("the message again", (all) => all.length === 2)
+  expect(world.taken.all).toEqual(["$hello", "$hello"])
+  expect(world.synced.all.slice(0, 4)).toEqual(["", "s1", "s2", "s1"])
+}, 60_000)
+
+test("a stop waits for the message in hand, and the next start goes on behind it", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  world.syncs.set("s1", sync("s2", { events: [message("hello")] }))
+  const answer = Promise.withResolvers<Response>()
+  world.inbound = () => answer.promise
+  const first = start()
+  await world.synced.until("the sync after the message", (all) => all.includes("s2"))
+  await world.taken.until("the message", (all) => all.length === 1)
+  first.connector.kill("SIGTERM")
+  await first.says("Stopping...")
+  answer.resolve(Response.json({ state: "accepted", relayId: "rly_1" }))
+  expect(await first.connector.exited).toBe(0)
+  expect(first.output()).toContain("[RELAY] accepted rly_1")
+
+  start()
+  await world.synced.until("the next start's sync", (all) => all.length === 4)
+  expect(world.synced.all).toEqual(["", "s1", "s2", "s2"])
+  expect(world.taken.all).toEqual(["$hello"])
+}, 60_000)
+
+test("a message the relay cannot take yet is left to the next start, and nobody is told that it is lost", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  world.syncs.set("s1", sync("s2", { events: [message("hello")] }))
+  world.inbound = async () => Response.json({ error: "starting" }, { status: 503 })
+  const first = start()
+  await world.taken.until("the message", (all) => all.length === 1)
+  first.connector.kill("SIGTERM")
+  expect(await first.connector.exited).toBe(0)
+  const tries = world.taken.all.length
+
+  world.inbound = async () => Response.json({ state: "accepted", relayId: "rly_1" })
+  const second = start()
+  await second.says("[RELAY] accepted rly_1")
+  expect(world.taken.all).toHaveLength(tries + 1)
+  expect(world.posted.all).toEqual([])
+}, 60_000)
+
+test("messages a sync leaves out, because a room had more than it lists, are fetched and keep their order", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  world.syncs.set("s1", sync("s2", { limited: true, prev_batch: "p5", events: [message("five"), message("six")] }))
+  const pages: Record<string, object> = {
+    p5: { chunk: [message("four"), message("three")], end: "p3" },
+    p3: { chunk: [message("two"), message("one")] },
+  }
+  const asked: string[] = []
+  world.older = (query) => {
+    asked.push(`${query.get("dir")} ${query.get("from")} ${query.get("to")}`)
+    // The first try fails, as it does while the server restarts.
+    return asked.length === 1 ? Response.json({ errcode: "M_UNKNOWN" }, { status: 502 }) : Response.json(pages[query.get("from") ?? ""])
+  }
+  start()
+  await world.taken.until("all six", (all) => all.length === 6)
+  expect(world.taken.all).toEqual(["$one", "$two", "$three", "$four", "$five", "$six"])
+  expect(asked).toEqual(["b p5 s1", "b p5 s1", "b p3 s1"])
+}, 60_000)
+
+test("an event whose handling fails is passed over: the connector lives on, and no start trips over it again", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  world.syncs.set("s1", sync("s2", { events: [message("odd")] }))
+  const members = world.members
+  world.members = () => {
+    world.members = members
+    world.syncs.set("s2", sync("s3", { events: [message("next")] }))
+    return {}
+  }
+  const first = start()
+  await first.says("[RELAY] accepted rly_1")
+  first.connector.kill("SIGTERM")
+  expect(await first.connector.exited).toBe(0)
+  const before = world.synced.all.length
+  start()
+  await world.synced.until("the next start's sync", (all) => all.length > before)
+  expect(world.synced.all.at(-1)).toBe("s3")
+  expect(world.taken.all).toEqual(["$next"])
+}, 60_000)
+
+test("a post that is being sent when the connector stops is confirmed to the relay first", async () => {
+  const { world, start } = setup()
+  const accepted = Promise.withResolvers<Response>()
+  world.send = () => accepted.promise
+  world.outbox.push({ outboxId: "obx_1", txnId: "txn_1", roomId: ROOM, threadRootId: "", replyToEventId: "", kind: "reply", text: "an answer" })
+  const { connector, says } = start()
+  await world.posted.until("the post", (all) => all.length === 1)
+  connector.kill("SIGTERM")
+  await says("Stopping...")
+  accepted.resolve(Response.json({ event_id: "$posted" }))
+  expect(await connector.exited).toBe(0)
+  expect(world.acknowledged).toEqual(["obx_1"])
+}, 60_000)
