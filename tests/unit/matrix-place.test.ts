@@ -149,6 +149,17 @@ test("a sync's answer that names no new place is none, and the same one is asked
   expect(asked).toEqual(["s1", "s1", "s1", "s1"])
 })
 
+test("a sync is asked for only when there is room for what it brings", async () => {
+  const { client, asked } = setup({ next_batch: "s2" })
+  const room = Promise.withResolvers<void>()
+  client.roomForMore = () => room.promise
+  const answer = Reflect.get(client, "doSync").call(client, "s1")
+  await new Promise((resolve) => setImmediate(resolve))
+  expect(asked).toEqual([])
+  room.resolve()
+  expect(await answer).toEqual({ next_batch: "s2" })
+})
+
 describe("a sync the library cannot process", () => {
   /** One round of the library's loop: it goes on behind a sync however that ended. */
   async function round(client: CatchingUpClient, token: string): Promise<{ next: string; stored: boolean }> {

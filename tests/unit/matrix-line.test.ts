@@ -76,7 +76,7 @@ function setup() {
   Object.assign(connector, { matrix, relay, roomSync, allowedUsers: new Set([OWNER]), allowedChannels: new Set([MAIN]), decryptAgainMs: 0, retryDelaysMs: [0, 0], threadIsolation: true })
   const call = (method: string, ...args: unknown[]): Promise<void> => Reflect.get(connector, method).call(connector, ...args)
   /** An event as a sync brings it: whether it is done. */
-  const arrive = (roomId: string, event: { type: string }): Promise<unknown> =>
+  const arrive = (roomId: string, event: { type: string; origin_server_ts?: number }): Promise<unknown> =>
     call("track", roomId, event, () => call(event.type === "m.reaction" ? "handleReaction" : "handleRoomMessage", roomId, event))
   return { said, taken, relay, crypto, matrix, roomSync, connector, call, arrive }
 }
@@ -368,6 +368,38 @@ describe("after a start", () => {
     expect(taken.map((request) => request.roomId)).toContain(QUESTIONS)
     expect(taken).toHaveLength(4)
   })
+
+  test("a message waits for the relay's rooms no longer than it may be passed on, and then lets the place go on", async () => {
+    const { said, taken, call, arrive } = setup()
+    const dayAgo = Date.now() - 24 * 3_600_000
+    void arrive("!unknown:example.org", { ...text("hello"), origin_server_ts: dayAgo + 20 })
+    void arrive("!unknown:example.org", { ...text("and this"), origin_server_ts: dayAgo + 30 })
+    expect<unknown>(await call("handledSoFar")).toBe(true)
+    expect({ said, taken }).toEqual({ said: [], taken: [] })
+  })
+})
+
+test("no more is asked for while too much waits, and the next sync comes as soon as something is done", async () => {
+  const { relay, connector, call, arrive } = setup()
+  Object.assign(connector, { maxUnderway: 2 })
+  let free = () => {}
+  relay.busy = new Promise((resolve) => { free = resolve })
+  const first = arrive(MAIN, text("!oc one"))
+  await call("roomForMore")
+  void arrive(MAIN, text("!oc two"))
+  let asked = false
+  const next = call("roomForMore").then(() => { asked = true })
+  await new Promise((resolve) => setImmediate(resolve))
+  expect(asked).toBe(false)
+  free()
+  await first
+  await next
+
+  relay.busy = new Promise(() => {})
+  for (const body of ["!oc three", "!oc four"]) void arrive(MAIN, text(body))
+  const stopped = call("roomForMore")
+  Reflect.get(connector, "ending").abort()
+  await stopped
 })
 
 function sealed(extra: Record<string, unknown> = {}) {

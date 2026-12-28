@@ -131,6 +131,8 @@ export class CatchingUpClient extends TypingAwareClient {
   gapFound?: (roomId: string, gap: Gap) => void
   /** Given a room's events when the library cannot process their sync. */
   unprocessed?: (roomId: string, events: readonly unknown[]) => void
+  /** Each sync waits for this before it is asked for. */
+  roomForMore?: () => Promise<void>
   /** Whether the sync being given out, or else the last one, was processed. If not, it comes again. */
   handedOut: Promise<boolean> = Promise.resolve(true)
   private position = ""
@@ -139,6 +141,7 @@ export class CatchingUpClient extends TypingAwareClient {
   protected override async doSync(token: string): Promise<unknown> {
     // The library goes on behind a sync it could not process.
     if (this.failures === 0) this.position = token
+    await this.roomForMore?.()
     const raw = await super.doSync(this.position)
     // It would also go on from nowhere, and that would be stored.
     if (!isRecord(raw) || typeof raw.next_batch !== "string" || !raw.next_batch) throw new Error("a sync was answered without a new place")
