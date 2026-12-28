@@ -117,7 +117,7 @@ import { RelayClient, RelayError } from "../src/relay/client"
 import { fetchVoiceAudio, forwardVoice } from "../src/relay/voice"
 import { downloadMatrixAudio, matrixAudio, matrixVoiceRequest, type MatrixAudio, type MatrixMediaClient } from "./matrix-media"
 import type { InboundRequest, OutboxItem, TypingRequest } from "../src/relay/types"
-import { TypingAwareClient, TypingForwarder } from "./matrix-typing"
+import { TypingAwareClient, TypingForwarder, type TypingFence } from "./matrix-typing"
 import { CatchingUpClient, SettledPlace } from "./matrix-place"
 import { inviteDecision } from "./matrix-invites"
 import { matrixHtml } from "./matrix-html"
@@ -184,8 +184,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private readonly runId = crypto.randomUUID()
   /** When the last sync that was processed had been asked for: every event the homeserver had by then has reached its handler. */
   private syncAskedMs: number | undefined
-  /** Events whose handler is not done, so the relay may not have them; `done` is false for one left for the next start. */
-  private readonly underway = new Map<object, { sentMs: number; done: Promise<boolean> }>()
+  /** Events whose handler is not done, so the relay may not have them; `done` is false for one left for the next start; `typing` is what came before one that has to wait its turn. */
+  private readonly underway = new Map<object, { sentMs: number; done: Promise<boolean>; typing?: TypingFence }>()
+  /** Relay mode: the last of them in each room, which the next one there waits for. */
+  private readonly lastInRoom = new Map<string, Promise<boolean>>()
   /** The relay's posts being sent right now. */
   private posting: Promise<void> = Promise.resolve()
   private inboundDelaysMs = RELAY_INBOUND_DELAYS_MS
@@ -265,16 +267,21 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
 
     this.matrix.on("room.failed_decryption", (roomId: string, event: any, error: Error) => {
       this.log(`[CRYPTO] Failed to decrypt in ${roomId}: ${errorSummary(error)}`)
-      void this.track(event, this.handleUndecryptable(roomId, event))
+      void this.track(roomId, event, () => this.handleUndecryptable(roomId, event))
     })
 
     this.matrix.on("room.encrypted_event", (_roomId: string, event: any) => this.encryptedRelations.remember(event))
-    this.matrix.on("room.message", (roomId: string, event: any) => this.track(event, this.handleRoomMessage(roomId, this.encryptedRelations.restore(event))))
+    this.matrix.on("room.message", (roomId: string, received: any) => {
+      const event = this.encryptedRelations.restore(received)
+      return this.track(roomId, event, () => this.handleRoomMessage(roomId, event))
+    })
     if (this.relay) this.roomSync = this.startRoomSync(matrix, this.relay, botUserId)
     // Reactions answer the relay's question posts; only relay mode has any.
-    this.matrix.on("room.event", (roomId: string, event: any) => {
-      if (this.relay && event?.type === "m.reaction") void this.track(event, this.handleReaction(roomId, this.encryptedRelations.restore(event)))
-      if (event?.type === "m.room.member") void this.roomSync?.memberEvent(roomId, event)
+    this.matrix.on("room.event", (roomId: string, received: any) => {
+      if (received?.type === "m.room.member") void this.roomSync?.memberEvent(roomId, received)
+      if (!this.relay || received?.type !== "m.reaction") return
+      const event = this.encryptedRelations.restore(received)
+      void this.track(roomId, event, () => this.handleReaction(roomId, event))
     })
     this.matrix.on("room.leave", (roomId: string) => void this.roomSync?.left(roomId))
     await this.matrix.start()
@@ -841,18 +848,34 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
   }
 
-  /** Keeps an event in hand until its handler is done. One left for the next start stays, so no place behind it is stored. */
-  private track(event: any, handled: Promise<void>): Promise<boolean> {
+  /**
+   * Keeps an event in hand until its handler is done. One left for the next start stays, so no place behind it is stored.
+   *
+   * In relay mode a room's events are handled one after the other, so that "no, don't" never gets ahead of what it takes
+   * back: not while an earlier message has to be sent again, and not in the batch that waited while the connector was
+   * off. An agent's turn has no such order, because it may wait for the message that answers it.
+   */
+  private track(roomId: string, event: any, handle: () => Promise<void>): Promise<boolean> {
+    const before = this.relay ? this.lastInRoom.get(roomId) : undefined
+    const handled = before
+      ? before.then((settled) => {
+          if (!settled) throw new LeftForNextStart()
+          return handle()
+        })
+      : handle()
     const done = handled.then(() => true, (err) => {
       if (err instanceof LeftForNextStart) return false
       // It would fail again on every start, so it counts as done.
       this.logError(`Failed to handle ${event.event_id}:`, err)
       return true
     }).then((settled) => {
-      if (settled) this.underway.delete(event)
-      return settled
+      if (!settled) return false
+      this.underway.delete(event)
+      if (this.lastInRoom.get(roomId) === done) this.lastInRoom.delete(roomId)
+      return true
     })
-    this.underway.set(event, { sentMs: event.origin_server_ts, done })
+    this.underway.set(event, { sentMs: event.origin_server_ts, done, typing: before && this.typingForwarder?.fence(roomId, event.sender) })
+    if (this.relay) this.lastInRoom.set(roomId, done)
     return done
   }
 
@@ -929,7 +952,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private async forwardToRelay(context: MatrixEventContext, event: any, query: string, implicit: boolean, extra: Partial<InboundRequest> = {}): Promise<void> {
     const request = relayInboundRequest(context, event, query, implicit, Date.now())
     Object.assign(request, extra)
-    const typing = this.typingForwarder?.fence(context.roomId, context.sender)
+    const typing = this.underway.get(event)?.typing ?? this.typingForwarder?.fence(context.roomId, context.sender)
     if (typing?.watermark) request.typingWatermark = typing.watermark
     for (let attempt = 0; ; attempt++) {
       await typing?.passed(TYPING_FENCE_MS)

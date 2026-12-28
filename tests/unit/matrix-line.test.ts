@@ -209,7 +209,7 @@ describe("what the relay hears of typing and syncs", () => {
     let free = () => {}
     relay.busy = new Promise((resolve) => { free = resolve })
     const message = { ...text("hello"), origin_server_ts: 4_000 }
-    const handled = call("track", message, call("handleRoomMessage", LINE, message))
+    const handled = call("track", LINE, message, () => call("handleRoomMessage", LINE, message))
     expect(await poll()).toEqual({ ...says, syncedMs: 4_000 })
     free()
     await handled
@@ -243,6 +243,29 @@ describe("what the relay hears of typing and syncs", () => {
     await call("handleRoomMessage", LINE, text("hello"))
     expect(steps).toEqual(["typing", "message", "typing", "message", "typing", "message"])
     expect(taken).toMatchObject([{ text: "hello", typingWatermark: watermark }])
+  })
+
+  test("a message that waits for the one before it names the typing before itself, not what came while it waited", async () => {
+    const { taken, relay, matrix, roomSync, call } = setup()
+    await roomSync.sync()
+    call("observeTyping", matrix, relay, BOT)
+    const typists = (...users: string[]) => matrix.syncObserver?.typing(new Map([[LINE, users]]))
+    typists(OWNER)
+    typists()
+    const reached = Promise.withResolvers<void>()
+    const free = Promise.withResolvers<void>()
+    const take = relay.inbound
+    relay.inbound = async (request) => {
+      reached.resolve()
+      await free.promise
+      return await take(request)
+    }
+    const handled = [text("one"), text("two")].map((message) => call("track", LINE, message, () => call("handleRoomMessage", LINE, message)))
+    await reached.promise
+    typists(OWNER)
+    free.resolve()
+    await Promise.all(handled)
+    expect(taken.map(({ text, typingWatermark }) => [text, typingWatermark?.seq])).toEqual([["one", 2], ["two", 2]])
   })
 
   test("the poll puts it into the relay's query", async () => {

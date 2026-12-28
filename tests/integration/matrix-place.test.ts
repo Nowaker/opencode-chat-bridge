@@ -7,6 +7,7 @@ import type { OutboxItem } from "../../src/relay/types"
 const BOT = "@bot:example.org"
 const OWNER = "@owner:example.org"
 const ROOM = "!main:example.org"
+const OTHER_ROOM = "!other:example.org"
 
 const cleanup: Array<() => unknown> = []
 afterEach(async () => { for (const undo of cleanup.splice(0).reverse()) await undo() })
@@ -50,7 +51,7 @@ function setup() {
     /** The answer to a sync from this position; one without an answer waits, as with nothing new. */
     syncs: new Map<string, object>(),
     older: (_query: URLSearchParams): Response => Response.json({ chunk: [] }),
-    inbound: async (): Promise<Response> => Response.json({ state: "accepted", relayId: "rly_1" }),
+    inbound: async (_eventId: string): Promise<Response> => Response.json({ state: "accepted", relayId: "rly_1" }),
     members: (): object => ({ joined: { [BOT]: {}, [OWNER]: {} } }),
     /** What the relay wants posted, once. */
     outbox: [] as OutboxItem[],
@@ -99,7 +100,7 @@ function setup() {
       if (pathname !== "/v1/inbound") return Response.json({})
       const { eventId } = await request.json() as { eventId: string }
       world.taken.add(eventId)
-      return await world.inbound()
+      return await world.inbound(eventId)
     },
   })
   cleanup.push(() => relay.stop(true))
@@ -109,7 +110,7 @@ function setup() {
       cwd: box,
       env: {
         PATH: process.env.PATH, HOME: box, MATRIX_STORAGE_PATH: join(box, "store"), MATRIX_ACCESS_TOKEN: "synthetic", MATRIX_HOMESERVER: homeserver.url.origin,
-        MATRIX_ALLOWED_USERS: OWNER, MATRIX_ALLOWED_ROOMS: ROOM, RELAY_SOCKET: socket,
+        MATRIX_ALLOWED_USERS: OWNER, MATRIX_ALLOWED_ROOMS: `${ROOM},${OTHER_ROOM}`, RELAY_SOCKET: socket,
       },
       stdout: "pipe", stderr: "inherit",
     })
@@ -162,21 +163,22 @@ test("a stop waits for the message in hand, and the next start goes on behind it
   expect(world.taken.all).toEqual(["$hello"])
 }, 60_000)
 
-test("a message the relay cannot take yet is left to the next start, and nobody is told that it is lost", async () => {
+test("a message the relay cannot take yet is left to the next start with those behind it, and nobody is told that it is lost", async () => {
   const { world, start } = setup()
   world.syncs.set("", sync("s1"))
-  world.syncs.set("s1", sync("s2", { events: [message("hello")] }))
+  world.syncs.set("s1", sync("s2", { events: [message("hello"), message("behind it")] }))
   world.inbound = async () => Response.json({ error: "starting" }, { status: 503 })
   const first = start()
   await world.taken.until("the message", (all) => all.length === 1)
   first.connector.kill("SIGTERM")
   expect(await first.connector.exited).toBe(0)
   const tries = world.taken.all.length
+  expect(new Set(world.taken.all)).toEqual(new Set(["$hello"]))
 
   world.inbound = async () => Response.json({ state: "accepted", relayId: "rly_1" })
-  const second = start()
-  await second.says("[RELAY] accepted rly_1")
-  expect(world.taken.all).toHaveLength(tries + 1)
+  start()
+  await world.taken.until("both", (all) => all.length === tries + 2)
+  expect(world.taken.all.slice(tries)).toEqual(["$hello", "$behind it"])
   expect(world.posted.all).toEqual([])
 }, 60_000)
 
@@ -198,6 +200,22 @@ test("messages a sync leaves out, because a room had more than it lists, are fet
   await world.taken.until("all six", (all) => all.length === 6)
   expect(world.taken.all).toEqual(["$one", "$two", "$three", "$four", "$five", "$six"])
   expect(asked).toEqual(["b p5 s1", "b p5 s1", "b p3 s1"])
+}, 60_000)
+
+test("a room's messages reach the relay in the order they were written, and another room waits for none of them", async () => {
+  const { world, start } = setup()
+  world.syncs.set("", sync("s1"))
+  const timeline = (...bodies: string[]) => ({ timeline: { events: bodies.map((body) => message(body)) } })
+  world.syncs.set("s1", { next_batch: "s2", rooms: { join: { [ROOM]: timeline("do it", "no, don't", "later"), [OTHER_ROOM]: timeline("elsewhere") } } })
+  const answers = [Response.json({ error: "starting" }, { status: 503 }), Response.json({ state: "accepted", relayId: "rly_2" })]
+  world.inbound = async (eventId) => {
+    if (eventId !== "$do it") return Response.json({ state: "accepted", relayId: "rly_1" })
+    await world.taken.until("the other room's message", (all) => all.includes("$elsewhere"))
+    return answers.shift() ?? Response.error()
+  }
+  start()
+  await world.taken.until("all of them", (all) => ["$do it", "$no, don't", "$later", "$elsewhere"].every((id) => all.includes(id)) && all.length === 5)
+  expect(world.taken.all.filter((id) => id !== "$elsewhere")).toEqual(["$do it", "$do it", "$no, don't", "$later"])
 }, 60_000)
 
 test("an event whose handling fails is passed over: the connector lives on, and no start trips over it again", async () => {
