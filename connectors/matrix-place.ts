@@ -9,7 +9,9 @@
  * done. What comes twice after that counts once: the relay knows each event by
  * its id.
  */
-import { LogService, SimpleFsStorageProvider, type MatrixClient } from "matrix-bot-sdk"
+import { existsSync, readFileSync, renameSync } from "node:fs"
+import { LogService, MemoryStorageProvider, type MatrixClient } from "matrix-bot-sdk"
+import { writePrivateFileAtomically } from "./matrix-auth"
 import { LeftForNextStart } from "./matrix-patience"
 import { TypingAwareClient } from "./matrix-typing"
 
@@ -19,27 +21,48 @@ const MAX_PAGES = 50
 /** How often a sync the library cannot process is asked for before its messages are given out without it. */
 const SYNC_TRIES = 5
 
-export class SettledPlace extends SimpleFsStorageProvider {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** The place in this file, or null for a start without one. A file that cannot be read is kept for a look. */
+function savedPlace(filename: string): string | null {
+  if (!existsSync(filename)) return null
+  try {
+    const saved: unknown = JSON.parse(readFileSync(filename, "utf8"))
+    return isRecord(saved) && typeof saved.syncToken === "string" ? saved.syncToken : null
+  } catch (error) {
+    const aside = `${filename}.unreadable-${Date.now()}`
+    renameSync(filename, aside)
+    LogService.error("SettledPlace", `The place could not be read, so this start has none. Its file is now ${aside}:`, error)
+    return null
+  }
+}
+
+/**
+ * Keeps the place in the file where matrix-bot-sdk's own storage keeps it, so an older connector finds it too. That
+ * storage writes over the file, which a full disk or a crash can leave half written; here the old one stays until the new
+ * one is whole.
+ */
+export class SettledPlace extends MemoryStorageProvider {
   private newest = 0
   private stored = 0
 
   /** `settled`: whether everything handed out so far is done, as soon as that is known. */
-  constructor(filename: string, private readonly settled: () => Promise<boolean>) {
-    super(filename)
+  constructor(private readonly filename: string, private readonly settled: () => Promise<boolean>) {
+    super()
+    super.setSyncToken(savedPlace(filename))
   }
 
   override setSyncToken(place: string | null): void {
     const turn = ++this.newest
     this.settled().then((done) => {
       if (!done || turn < this.stored) return
+      if (place !== this.getSyncToken()) writePrivateFileAtomically(this.filename, JSON.stringify({ syncToken: place }))
       super.setSyncToken(place)
       this.stored = turn
     }).catch((error) => LogService.error("SettledPlace", "The place could not be stored; the next one will be tried:", error))
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 /** What a sync left out of a room: the events after the place it was asked from, `to`, and before the ones it lists, `from`. */

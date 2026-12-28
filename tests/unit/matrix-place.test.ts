@@ -1,14 +1,18 @@
-import { describe, expect, test } from "bun:test"
-import { LogService, MemoryStorageProvider } from "matrix-bot-sdk"
+import { afterEach, describe, expect, test } from "bun:test"
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { LogService, MemoryStorageProvider, SimpleFsStorageProvider } from "matrix-bot-sdk"
 import { LeftForNextStart } from "../../connectors/matrix-patience"
-import { CatchingUpClient, readGap } from "../../connectors/matrix-place"
+import { CatchingUpClient, readGap, SettledPlace } from "../../connectors/matrix-place"
 
 const ROOM = "!main:example.org"
 const event = (id: string) => ({ type: "m.room.message", event_id: id, sender: "@owner:example.org" })
 
+LogService.setLogger({ info() {}, warn() {}, error() {}, debug() {}, trace() {} })
+
 /** The client, with a homeserver that gives these answers in turn and keeps what it was asked for. */
 function setup(...answers: unknown[]) {
-  LogService.setLogger({ info() {}, warn() {}, error() {}, debug() {}, trace() {} })
   const client = new CatchingUpClient("http://127.0.0.1:9", "synthetic", new MemoryStorageProvider())
   const asked: string[] = []
   client.doRequest = async (_method: unknown, _path: unknown, query?: { since?: string; from?: string }) => {
@@ -19,6 +23,68 @@ function setup(...answers: unknown[]) {
   }
   return { client, asked }
 }
+
+describe("the place", () => {
+  const boxes: string[] = []
+  afterEach(() => { for (const box of boxes.splice(0)) rmSync(box, { recursive: true, force: true }) })
+  function place(content?: string) {
+    const box = mkdtempSync(join(tmpdir(), "matrix-place-"))
+    boxes.push(box)
+    const file = join(box, "bot-state.json")
+    if (content !== undefined) writeFileSync(file, content)
+    return { box, file, open: (settled = async () => true) => new SettledPlace(file, settled) }
+  }
+  /** Stores a place. It is in the file once every promise that is due has run. */
+  async function store(storage: SettledPlace, token: string): Promise<void> {
+    storage.setSyncToken(token)
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+
+  test("is found again by the next start, and by a connector that uses the library's own storage", async () => {
+    const { box, file, open } = place()
+    const first = open()
+    expect(first.getSyncToken()).toBeNull()
+    await store(first, "s1")
+    expect(open().getSyncToken()).toBe("s1")
+    expect([statSync(file).mode & 0o777, readdirSync(box)]).toEqual([0o600, ["bot-state.json"]])
+    const older = new SimpleFsStorageProvider(file)
+    expect(older.getSyncToken()).toBe("s1")
+    older.setSyncToken("s2")
+    expect(open().getSyncToken()).toBe("s2")
+  })
+
+  test("is written whole or not at all, and only when it changed", async () => {
+    const { box, file, open } = place()
+    const storage = open()
+    await store(storage, "s1")
+    const { ino } = statSync(file)
+    await store(storage, "s1")
+    expect(statSync(file).ino).toBe(ino)
+    chmodSync(box, 0o500)
+    await store(storage, "s2")
+    chmodSync(box, 0o700)
+    expect(open().getSyncToken()).toBe("s1")
+    await store(storage, "s2")
+    expect(open().getSyncToken()).toBe("s2")
+  })
+
+  test("is none when the file cannot be read, which is then kept for a look", async () => {
+    const { box, open } = place('{"syncToken": "s1')
+    const storage = open()
+    expect(storage.getSyncToken()).toBeNull()
+    const [aside] = readdirSync(box)
+    expect(aside).toStartWith("bot-state.json.unreadable-")
+    expect(readFileSync(join(box, aside ?? ""), "utf8")).toBe('{"syncToken": "s1')
+    await store(storage, "s2")
+    expect(open().getSyncToken()).toBe("s2")
+  })
+
+  test("stays where it is while something before it is not done", async () => {
+    const { open } = place('{"syncToken": "s1"}')
+    await store(open(async () => false), "s2")
+    expect(open().getSyncToken()).toBe("s1")
+  })
+})
 
 describe("a gap", () => {
   const straight = <T>(request: () => Promise<T>) => request()
