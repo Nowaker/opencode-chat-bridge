@@ -133,7 +133,7 @@ const RELAY_SOCKET = process.env.RELAY_SOCKET || ""
 const RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000, 60_000]
 /** For how long after it was written a message is passed on, and tried to be. */
 const MESSAGE_LIFETIME_MS = config.matrix.maxMessageAgeHours * 60 * 60_000
-/** On a start without a place, how long before it a message may have been written to count as new. */
+/** Without a place, how long before the first start a message may have been written to count as new. */
 const FIRST_START_SLACK_MS = 60_000
 /** For how long a room's messages wait for older ones that the homeserver does not give. */
 const GAP_LIFETIME_MS = 15 * 60_000
@@ -217,7 +217,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private readonly underway = new Map<object, { sentMs: number; done: Promise<boolean>; typing?: TypingFence }>()
   /** Relay mode: the last of them in each room, which the next one there waits for. */
   private readonly lastInRoom = new Map<string, Promise<boolean>>()
-  /** On a start without a place, what was written before this is not passed on. */
+  /** Without a place, what was written before this is not passed on. */
   private firstStartMs = 0
   /** What came too late to be passed on, by room, until the room hears of it. */
   private readonly leftOut = new Map<string, any[]>()
@@ -294,7 +294,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const cryptoStorage = new RustSdkCryptoStorageProvider(CRYPTO_STORAGE_PATH)
     if (this.relay) {
       const place = new SettledPlace(STATE_STORAGE_PATH, () => this.handledSoFar())
-      if (!place.getSyncToken()) this.firstStartMs = Date.now() - FIRST_START_SLACK_MS
+      if (place.firstStartMs !== undefined) this.firstStartMs = place.firstStartMs - FIRST_START_SLACK_MS
       this.syncs = new CatchingUpClient(HOMESERVER, accessToken, place, cryptoStorage)
       this.syncs.gapFound = (roomId, gap) => this.gapFound(roomId, gap)
       this.syncs.unprocessed = (roomId, events) => {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -72,11 +72,29 @@ describe("the place", () => {
     const { box, open } = place('{"syncToken": "s1')
     const storage = open()
     expect(storage.getSyncToken()).toBeNull()
-    const [aside] = readdirSync(box)
+    const aside = readdirSync(box).find((name) => name !== "bot-state.json")
     expect(aside).toStartWith("bot-state.json.unreadable-")
     expect(readFileSync(join(box, aside ?? ""), "utf8")).toBe('{"syncToken": "s1')
     await store(storage, "s2")
     expect(open().getSyncToken()).toBe("s2")
+  })
+
+  test("has the time of the first start until there is one, however often the connector starts before that", async () => {
+    const { file, open } = place()
+    try {
+      setSystemTime(1_000)
+      expect(open().firstStartMs).toBe(1_000)
+      expect(new SimpleFsStorageProvider(file).getSyncToken()).toBeNull()
+      setSystemTime(9_000)
+      const again = open()
+      expect(again.firstStartMs).toBe(1_000)
+      await store(again, "s1")
+      expect(open().firstStartMs).toBeUndefined()
+      writeFileSync(file, '{"syncToken": null, "filter": null}')
+      expect(open().firstStartMs).toBe(9_000)
+    } finally {
+      setSystemTime()
+    }
   })
 
   test("stays where it is while something before it is not done", async () => {

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { OutboxItem } from "../../src/relay/types"
@@ -114,6 +114,13 @@ function setup() {
     mkdirSync(join(box, "store"))
     writeFileSync(join(box, "store/bot-state.json"), JSON.stringify({ syncToken, filter: null, appserviceUsers: {}, appserviceTransactions: {}, kvStore: {} }, null, 2))
   }
+  /** Moves the time of the first start that a connector without a place wrote down. */
+  const wroteFirstStart = (firstStartMs: number) => {
+    const file = join(box, "store/bot-state.json")
+    const saved = JSON.parse(readFileSync(file, "utf8"))
+    expect(saved).toEqual({ syncToken: null, firstStartMs: expect.any(Number) })
+    writeFileSync(file, JSON.stringify({ ...saved, firstStartMs }))
+  }
   const start = () => {
     const connector = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../../connectors/matrix.ts")], {
       cwd: box,
@@ -130,7 +137,7 @@ function setup() {
     const says = (text: string) => said.until(text, (all) => all.join("").includes(text))
     return { connector, says, output: () => said.all.join("") }
   }
-  return { world, endedAt, start }
+  return { world, endedAt, wroteFirstStart, start }
 }
 
 test("a message still on its way when the connector dies is handed over by the next one", async () => {
@@ -288,6 +295,25 @@ test("a start without a place carries out nothing that was written before it", a
   await world.posted.until("the line", (all) => all.length === 1)
   expect(world.taken.all).toEqual(["$now"])
   expect(world.posted.all[0]?.body).toContain("⚠ 1 message, written ")
+}, 60_000)
+
+test("a message that came after the first start is still new to the next one, when no place was saved in between", async () => {
+  const { world, start, wroteFirstStart } = setup()
+  world.syncs.set("", sync("s1", { events: [message("written before", 0.1), message("hello")] }))
+  world.inbound = async () => Response.json({ error: "starting" }, { status: 503 })
+  const first = start()
+  await world.taken.until("the message", (all) => all.length === 1)
+  first.connector.kill("SIGKILL")
+  await first.connector.exited
+  const tries = world.taken.all.length
+  // As if the first start had been an hour ago, and the message had come soon after it.
+  wroteFirstStart(Date.now() - 3_600_000)
+  world.syncs.set("", sync("s1", { events: [message("written before", 1.1), message("hello", 0.9)] }))
+  world.inbound = async () => Response.json({ state: "accepted", relayId: "rly_1" })
+  start()
+  await world.taken.until("it again", (all) => all.length > tries)
+  await world.synced.until("the sync after it", (all) => all.includes("s1"))
+  expect(world.taken.all.slice(tries)).toEqual(["$hello"])
 }, 60_000)
 
 test("a room's messages reach the relay in the order they were written, and another room waits for none of them", async () => {

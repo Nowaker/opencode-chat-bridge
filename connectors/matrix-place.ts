@@ -28,17 +28,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-/** The place in this file, or null for a start without one. A file that cannot be read is kept for a look. */
-function savedPlace(filename: string): string | null {
-  if (!existsSync(filename)) return null
+/** What this file holds, or nothing. One that cannot be read is kept for a look. */
+function savedIn(filename: string): Record<string, unknown> {
+  if (!existsSync(filename)) return {}
   try {
     const saved: unknown = JSON.parse(readFileSync(filename, "utf8"))
-    return isRecord(saved) && typeof saved.syncToken === "string" ? saved.syncToken : null
+    return isRecord(saved) ? saved : {}
   } catch (error) {
     const aside = `${filename}.unreadable-${Date.now()}`
     renameSync(filename, aside)
     LogService.error("SettledPlace", `The place could not be read, so this start has none. Its file is now ${aside}:`, error)
-    return null
+    return {}
   }
 }
 
@@ -46,15 +46,27 @@ function savedPlace(filename: string): string | null {
  * Keeps the place in the file where matrix-bot-sdk's own storage keeps it, so an older connector finds it too. That
  * storage writes over the file, which a full disk or a crash can leave half written; here the old one stays until the new
  * one is whole.
+ *
+ * Until there is a place, the file holds the time of the first start. A later one would otherwise take what was written
+ * since then for older than itself.
  */
 export class SettledPlace extends MemoryStorageProvider {
+  /** When the connector first started without a place, unless there is one. */
+  readonly firstStartMs: number | undefined
   private newest = 0
   private stored = 0
 
   /** `settled`: whether everything handed out so far is done, as soon as that is known. */
   constructor(private readonly filename: string, private readonly settled: () => Promise<boolean>) {
     super()
-    super.setSyncToken(savedPlace(filename))
+    const { syncToken, firstStartMs } = savedIn(filename)
+    if (typeof syncToken === "string" && syncToken) {
+      super.setSyncToken(syncToken)
+      return
+    }
+    super.setSyncToken(null)
+    this.firstStartMs = typeof firstStartMs === "number" ? firstStartMs : Date.now()
+    if (this.firstStartMs !== firstStartMs) writePrivateFileAtomically(filename, JSON.stringify({ syncToken: null, firstStartMs: this.firstStartMs }))
   }
 
   override setSyncToken(place: string | null): void {
