@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test"
+import { MatrixError } from "matrix-bot-sdk"
 import { MatrixConnector } from "../../connectors/matrix"
 import type { OutboxItem } from "../../src/relay/types"
 
@@ -35,7 +36,7 @@ function item(overrides: Partial<OutboxItem>): OutboxItem {
   return { outboxId: "obx_1", txnId: "aibr-obx_1", roomId: ROOM, threadRootId: "", replyToEventId: "$post", text: "", kind: "redaction", ...overrides }
 }
 
-const refused = Object.assign(new Error("M_FORBIDDEN"), { statusCode: 403 })
+const refused = new MatrixError({ errcode: "M_FORBIDDEN", error: "whatever the server wrote", retry_after_ms: 0 }, 403)
 
 describe("a mark the relay takes back", () => {
   test("is redacted under the item's own transaction, and the redaction acknowledges it", async () => {
@@ -50,7 +51,7 @@ describe("a mark the relay takes back", () => {
     answers.push(refused, new Error("socket closed"))
     await deliver(item({ redacts: "$mark" }))
     await deliver(item({ redacts: "$mark" }))
-    expect(told).toEqual([["nack", "obx_1", "M_FORBIDDEN", true], ["nack", "obx_1", "socket closed", false]])
+    expect(told).toEqual([["nack", "obx_1", "HTTP 403 M_FORBIDDEN", true], ["nack", "obx_1", "socket closed", false]])
   })
 
   test("that names no reaction is given up without a request", async () => {

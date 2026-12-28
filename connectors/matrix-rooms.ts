@@ -28,6 +28,7 @@
  */
 
 import type { OwnerMembership, RoomClaimResponse, RoomClaimSource, RoomsResponse, RoomWanted } from "../src/relay/types"
+import { errorSummary } from "./matrix-errors"
 import { OWNER_MEMBERSHIPS } from "../src/relay/types"
 
 /** The creation-content key a created room carries its relay request id under. */
@@ -310,7 +311,7 @@ export class RoomSync {
     const wait = rateLimitMs(error)
     if (wait !== null) this.blockedUntil = Math.max(this.blockedUntil, this.options.now() + wait)
     const message = wait === null
-      ? `${what}: ${error instanceof Error ? error.message : String(error)}`
+      ? `${what}: ${errorSummary(error)}`
       : `${what}: rate limited by the homeserver; trying again in ${Math.ceil(wait / 1000)} s`
     if (message !== this.lastError) this.options.log(`[ROOMS] ${message}`)
     this.lastError = message

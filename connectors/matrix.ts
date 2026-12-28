@@ -33,7 +33,6 @@ import {
   MatrixAuth,
   MatrixClient,
   MessageEvent,
-  RichConsoleLogger,
   RustSdkCryptoStorageProvider,
   SimpleFsStorageProvider,
 } from "matrix-bot-sdk"
@@ -112,6 +111,7 @@ import {
   isShortIdAnswer,
 } from "./matrix-thread-helpers"
 import { diagnoseEmptyResponse } from "../src/acp-response-diagnostics"
+import { errorSummary, forLog, sdkLogger, statusOf } from "./matrix-errors"
 import { resolveMatrixAccessToken, writePrivateFileAtomically } from "./matrix-auth"
 import { RelayClient, RelayError } from "../src/relay/client"
 import { fetchVoiceAudio, forwardVoice } from "../src/relay/voice"
@@ -199,6 +199,10 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     this.threadIsolation = THREAD_ISOLATION
   }
 
+  protected override logError(message: string, ...args: unknown[]): void {
+    super.logError(message, ...args.map(forLog))
+  }
+
   // ---------------------------------------------------------------------------
   // Lifecycle
   // ---------------------------------------------------------------------------
@@ -231,15 +235,16 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     this.lockStorage()
     fs.mkdirSync(CRYPTO_STORAGE_PATH, { recursive: true })
 
+    // Before the sign-in, whose request holds the password.
+    LogService.setLogger(sdkLogger())
+    LogService.setLevel(LogLevel.INFO)
+    LogService.muteModule("Metrics")
+
     let accessToken = await this.getOrCreateAccessToken()
     if (!accessToken) {
       console.error("Error: Could not obtain access token")
       process.exit(1)
     }
-
-    LogService.setLogger(new RichConsoleLogger())
-    LogService.setLevel(LogLevel.INFO)
-    LogService.muteModule("Metrics")
 
     const stateStorage = new SimpleFsStorageProvider(STATE_STORAGE_PATH)
     const cryptoStorage = new RustSdkCryptoStorageProvider(CRYPTO_STORAGE_PATH)
@@ -251,7 +256,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     this.matrix.on("room.invite", (roomId: string, event: unknown) => this.handleInvite(roomId, event, botUserId))
 
     this.matrix.on("room.failed_decryption", (roomId: string, event: any, error: Error) => {
-      this.log(`[CRYPTO] Failed to decrypt in ${roomId}: ${error.message}`)
+      this.log(`[CRYPTO] Failed to decrypt in ${roomId}: ${errorSummary(error)}`)
       void this.track(event, this.handleUndecryptable(roomId, event))
     })
 
@@ -477,8 +482,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       const accessToken = client.accessToken
       this.log("Password login successful")
       return accessToken
-    } catch (err: any) {
-      this.logError("Password login failed:", err.message || err)
+    } catch (err) {
+      this.logError("Password login failed:", err)
       return null
     }
   }
@@ -670,7 +675,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     try {
       decrypted = (await this.matrix!.crypto.decryptRoomEvent(new EncryptedRoomEvent(event), roomId)).raw
     } catch (err) {
-      this.logError(`[CRYPTO] ${event.event_id} still not decrypted: ${err instanceof Error ? err.message : String(err)}`)
+      this.logError(`[CRYPTO] ${event.event_id} still not decrypted: ${errorSummary(err)}`)
       await this.notDelivered(this.lineContext(roomId, event), event, "⚠ I could not decrypt this message, so the session did not get it. Send it again.")
       return
     }
@@ -710,7 +715,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         this.log(`[INVITE] declined ${roomId}: ${decision.reason}`)
       }
     } catch (err) {
-      this.logError(`[INVITE] ${decision.join ? "join" : "decline"} of ${roomId} failed: ${err instanceof Error ? err.message : String(err)}`)
+      this.logError(`[INVITE] ${decision.join ? "join" : "decline"} of ${roomId} failed: ${errorSummary(err)}`)
     }
   }
 
@@ -808,7 +813,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         lastError = ""
       },
       failed: (error) => {
-        const message = error instanceof Error ? error.message : String(error)
+        const message = errorSummary(error)
         if (message !== lastError) this.logError(`[RELAY] typing not forwarded: ${message}`)
         lastError = message
       },
@@ -846,7 +851,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       const route = routes["matrix"]
       this.log(`[RELAY] reachable; matrix route ${route?.enabled ? `-> ${route.sessionID}` : "is not enabled there"}`)
     } catch (err) {
-      this.logError(`[RELAY] not reachable yet: ${err instanceof Error ? err.message : String(err)}`)
+      this.logError(`[RELAY] not reachable yet: ${errorSummary(err)}`)
     }
   }
 
@@ -914,7 +919,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         const retryable = !(err instanceof RelayError) || err.retryable
         const delay = this.inboundDelaysMs[attempt]
         if (!retryable || delay === undefined || this.stopping) {
-          this.logError(`[RELAY] inbound failed [${context.sessionId}]: ${err instanceof Error ? err.message : String(err)}`)
+          this.logError(`[RELAY] inbound failed [${context.sessionId}]: ${errorSummary(err)}`)
           await this.notDelivered(context, event, "⚠ The relay did not take this message, so it was not delivered. Resend it once the relay is back.")
           return
         }
@@ -938,7 +943,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           await this.deliverRelayItem(item)
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
+        const message = errorSummary(err)
         if (message !== lastError) this.logError(`[RELAY] outbox unavailable: ${message}`)
         lastError = message
         await Bun.sleep(5_000)
@@ -956,12 +961,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     try {
       chatEventId = await (deadline ? Promise.race([send, timedOut.promise]) : send)
     } catch (err) {
-      const status = (err as { statusCode?: unknown })?.statusCode
+      const status = statusOf(err)
       // A 4xx other than rate limiting is a refusal that a retry cannot fix.
       // Anything else may have landed; the relay offers it again under the
       // same transaction id, which the homeserver deduplicates.
-      const definite = err instanceof NothingToSend || (typeof status === "number" && status >= 400 && status < 500 && status !== 429)
-      const message = err instanceof Error ? err.message : String(err)
+      const definite = err instanceof NothingToSend || (status !== undefined && status >= 400 && status < 500 && status !== 429)
+      const message = errorSummary(err)
       this.logError(`[RELAY] post ${item.outboxId} failed${definite ? " (refused)" : ""}: ${message}`)
       const nack = this.relay!.nack(item.outboxId, message, definite)
         .catch((nackErr) => this.logError(`[RELAY] nack of ${item.outboxId} failed:`, nackErr))
@@ -990,7 +995,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     try {
       await this.redact(item.roomId, eventId, `${item.txnId}-redact`)
     } catch (err) {
-      this.logError(`[RELAY] could not remove the earlier status reaction for ${item.outboxId}: ${err instanceof Error ? err.message : String(err)}`)
+      this.logError(`[RELAY] could not remove the earlier status reaction for ${item.outboxId}: ${errorSummary(err)}`)
     }
   }
 
@@ -1464,8 +1469,11 @@ async function main() {
 }
 
 if (import.meta.main) {
-  main().catch((err) => {
-    console.error("Fatal error:", err)
+  // Bun would print the whole reason, and a raw HTTP answer holds its request with the bot's login.
+  const fatal = (err: unknown) => {
+    console.error("Fatal error:", forLog(err))
     process.exit(1)
-  })
+  }
+  process.on("unhandledRejection", fatal)
+  main().catch(fatal)
 }
