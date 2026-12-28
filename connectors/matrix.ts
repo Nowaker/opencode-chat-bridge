@@ -1041,7 +1041,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     return done && (await Promise.all(this.leftOutLines)).every(Boolean)
   }
 
-  /** The relay has everything that was sent or typed before this; undefined until the first sync. */
+  /** Everything written or typed before this is dealt with: the relay has it, or will not get it. Undefined until the first sync. */
   private syncedMs(): number | undefined {
     if (this.syncAskedMs === undefined) return undefined
     return Math.min(this.syncAskedMs, this.typingForwarder?.oldestMs() ?? Infinity, ...Array.from(this.underway.values(), ({ sentMs }) => sentMs))
