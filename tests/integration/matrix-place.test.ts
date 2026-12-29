@@ -64,6 +64,7 @@ function setup() {
     synced: new Seen<string>(),
     /** The messages the relay was given. */
     taken: new Seen<string>(),
+    postedAt: new Map<string, number>(),
     /** What the connector wrote into the room. */
     posted: new Seen<{ body?: string }>(),
   }
@@ -102,7 +103,8 @@ function setup() {
       if (pathname === "/v1/outbox") return world.outbox.length + world.typing.length ? Response.json({ items: world.outbox.splice(0), typingRooms: world.typing.splice(0) }) : await idle()
       if (pathname === "/v1/outbox/ack") world.acknowledged.push((await request.json() as { outboxId: string }).outboxId)
       if (pathname !== "/v1/inbound") return Response.json({})
-      const { eventId } = await request.json() as { eventId: string }
+      const { eventId, postedAt } = await request.json() as { eventId: string; postedAt: number }
+      world.postedAt.set(eventId, postedAt)
       world.taken.add(eventId)
       return await world.inbound(eventId)
     },
@@ -330,6 +332,35 @@ test("a room's messages reach the relay in the order they were written, and anot
   start()
   await world.taken.until("all of them", (all) => ["$do it", "$no, don't", "$later", "$elsewhere"].every((id) => all.includes(id)) && all.length === 5)
   expect(world.taken.all.filter((id) => id !== "$elsewhere")).toEqual(["$do it", "$do it", "$no, don't", "$later"])
+}, 60_000)
+
+test("odd timestamps use sync arrival, even when messages wait in their room", async () => {
+  const { world, endedAt, start } = setup()
+  endedAt("s1")
+  const release = Promise.withResolvers<void>()
+  const { origin_server_ts: valid, ...missing } = message("missing")
+  world.syncs.set("s1", sync("s2", { events: [
+    message("blocker"), missing, { ...message("invalid"), origin_server_ts: "invalid" },
+    { ...message("future"), origin_server_ts: valid + 6 * 60_000 },
+    { ...message("valid"), origin_server_ts: valid },
+  ] }))
+  world.inbound = async (id) => {
+    if (id === "$blocker") await release.promise
+    return Response.json({ state: "accepted" })
+  }
+  const before = Date.now()
+  start()
+  await world.synced.until("the next sync", (all) => all.includes("s2"))
+  const after = Date.now()
+  await Bun.sleep(50)
+  release.resolve()
+  await world.taken.until("all the queued messages", (all) => all.includes("$valid"))
+  expect(world.postedAt.get("$valid")).toBe(valid)
+  for (const id of ["$missing", "$invalid", "$future"]) {
+    expect(world.postedAt.get(id)).toBeGreaterThanOrEqual(before)
+    expect(world.postedAt.get(id)).toBeLessThanOrEqual(after)
+    expect(world.postedAt.get(id)).toBe(world.postedAt.get("$missing"))
+  }
 }, 60_000)
 
 test("a message that is deleted while the relay is away is not carried out when the relay is back", async () => {

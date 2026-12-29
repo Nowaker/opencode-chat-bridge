@@ -7,7 +7,7 @@ import { LeftForNextStart } from "../../connectors/matrix-patience"
 import { CatchingUpClient, readGap, SettledPlace } from "../../connectors/matrix-place"
 
 const ROOM = "!main:example.org"
-const event = (id: string) => ({ type: "m.room.message", event_id: id, sender: "@owner:example.org" })
+const event = (id: string) => ({ type: "m.room.message", event_id: id, sender: "@owner:example.org", origin_server_ts: 1 })
 
 LogService.setLogger({ info() {}, warn() {}, error() {}, debug() {}, trace() {} })
 
@@ -139,6 +139,22 @@ describe("a gap", () => {
     const stopped = readGap(client, ROOM, gap, async () => { throw new LeftForNextStart() })
     expect(await stopped.catch((error: unknown) => error)).toBeInstanceOf(LeftForNextStart)
   })
+
+  test("a backfill page's odd timestamp counts from the answer, not when its caller resumes", async () => {
+    const arrival = Date.UTC(2026, 0, 1)
+    const { client } = setup({ chunk: [{ ...event("$3"), origin_server_ts: -1 }] })
+    setSystemTime(arrival)
+    try {
+      const result = await readGap(client, ROOM, gap, async (request) => {
+        const answer = await request()
+        setSystemTime(arrival + 60_000)
+        return answer
+      })
+      expect(result.events).toEqual([{ ...event("$3"), origin_server_ts: arrival }])
+    } finally {
+      setSystemTime()
+    }
+  })
 })
 
 test("a sync's answer that names no new place is none, and the same one is asked for again", async () => {
@@ -201,5 +217,24 @@ describe("a sync the library cannot process", () => {
     expect(asked).toEqual(["s1", "s1", "s1", "s1", "s1", "s2"])
     expect(stored).toEqual([false, false, false, false, true, false])
     expect(given).toEqual([[ROOM, [event("$1")]]])
+  })
+
+  test("the fallback batch retains the first arrival through SDK retries", async () => {
+    const arrival = Date.UTC(2026, 0, 1)
+    const odd = { ...event("$1"), origin_server_ts: NaN }
+    const answers = Array.from({ length: 5 }, () => ({ ...batch, rooms: { join: { [ROOM]: { timeline: { events: [{ ...odd }] } } } } }))
+    const { client } = setup(...answers)
+    client.on("account_data", () => { throw new Error("odd") })
+    const given: unknown[] = []
+    client.unprocessed = (_room, events) => { given.push(...events) }
+    try {
+      for (let i = 0; i < 5; i++) {
+        setSystemTime(arrival + i * 60_000)
+        await round(client, i === 0 ? "s1" : "s2")
+      }
+      expect(given).toEqual([{ ...odd, origin_server_ts: arrival }])
+    } finally {
+      setSystemTime()
+    }
   })
 })

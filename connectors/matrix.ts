@@ -191,7 +191,7 @@ interface EditSend {
 }
 
 function sentAt(event: any): number {
-  return typeof event?.origin_server_ts === "number" ? event.origin_server_ts : Date.now()
+  return event.origin_server_ts
 }
 
 function sentEventId(response: { event_id?: unknown } | null | undefined): string {
@@ -1040,7 +1040,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       if (this.lastInRoom.get(roomId) === done) this.lastInRoom.delete(roomId)
       return true
     })
-    this.underway.set(event, { sentMs: event.origin_server_ts, done, typing: before && this.typingForwarder?.fence(roomId, event.sender) })
+    this.underway.set(event, { sentMs: sentAt(event), done, typing: before && this.typingForwarder?.fence(roomId, event.sender) })
     if (this.relay) this.lastInRoom.set(roomId, done)
     const soFar = this.allSoFar
     this.allSoFar = done.then(async (settled) => await soFar && settled)
@@ -1191,12 +1191,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       await this.notDelivered(context, event, text)
     }
     const bytes = await fetchVoiceAudio({ log: (line) => this.log(line), warn }, audio.declaredBytes, download)
-    if (bytes) await this.handOver(context, event, () => this.relay!.voice(matrixVoiceRequest(context, event, audio, Date.now()), bytes))
+    if (bytes) await this.handOver(context, event, () => this.relay!.voice(matrixVoiceRequest(context, event, audio, sentAt(event)), bytes))
   }
 
   private async forwardToRelay(context: MatrixEventContext, event: any, query: string, implicit: boolean, extra: Partial<InboundRequest> = {}): Promise<void> {
     if (this.tooLate(context.roomId, event)) return
-    const request = relayInboundRequest(context, event, query, implicit, Date.now())
+    const request = relayInboundRequest(context, event, query, implicit, sentAt(event))
     Object.assign(request, extra)
     const typing = this.underway.get(event)?.typing ?? this.typingForwarder?.fence(context.roomId, context.sender)
     if (typing?.watermark) request.typingWatermark = typing.watermark

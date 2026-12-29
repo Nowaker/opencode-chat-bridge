@@ -430,7 +430,7 @@ describe("after a start", () => {
       call("handleRoomMessage", QUESTIONS, text("Q5 2")),
       call("handleRoomMessage", LINE, text("two")),
       call("handleRoomMessage", "!stranger:example.org", text("three")),
-      call("handleReaction", LINE, { type: "m.reaction", event_id: "$thumb", sender: OWNER, content: { "m.relates_to": { rel_type: "m.annotation", event_id: "$post", key: "👍" } } }),
+      call("handleReaction", LINE, { type: "m.reaction", event_id: "$thumb", sender: OWNER, origin_server_ts: Date.now(), content: { "m.relates_to": { rel_type: "m.annotation", event_id: "$post", key: "👍" } } }),
     ]
     await roomSync.sync()
     expect(taken).toEqual([])

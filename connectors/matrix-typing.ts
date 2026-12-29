@@ -13,6 +13,7 @@
 import { MatrixClient } from "matrix-bot-sdk"
 import { RelayError } from "../src/relay/client"
 import type { TypingRequest, TypingWatermark } from "../src/relay/types"
+import { stampEventTimes, timelines } from "./matrix-timestamps"
 
 /** A report the relay has not taken by then is given up. */
 const REPORT_LIFETIME_MS = 10 * 60_000
@@ -242,10 +243,14 @@ export interface SyncObserver {
 export class TypingAwareClient extends MatrixClient {
   syncObserver: SyncObserver | null = null
   private askedMs = 0
+  protected timestampFallbacks?: Map<string, number>
 
-  protected override doSync(token: string): Promise<unknown> {
+  protected override async doSync(token: string): Promise<unknown> {
     this.askedMs = Date.now()
-    return super.doSync(token)
+    const raw = await super.doSync(token)
+    const arrivedMs = Date.now()
+    for (const [, timeline] of timelines(raw)) stampEventTimes(timeline.events, arrivedMs, this.timestampFallbacks)
+    return raw
   }
 
   protected override async processSync(

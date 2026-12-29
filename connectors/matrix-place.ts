@@ -16,6 +16,7 @@ import { existsSync, readFileSync, renameSync } from "node:fs"
 import { LogService, MemoryStorageProvider, type MatrixClient } from "matrix-bot-sdk"
 import { writePrivateFileAtomically } from "./matrix-auth"
 import { LeftForNextStart } from "./matrix-patience"
+import { isRecord, stampEventTimes, timelines } from "./matrix-timestamps"
 import { TypingAwareClient } from "./matrix-typing"
 import type { MatrixSeals } from "./matrix-sealed"
 
@@ -24,10 +25,6 @@ const PAGE_EVENTS = 100
 const MAX_GAP_EVENTS = 5_000
 /** How often a sync the library cannot process is asked for before its messages are given out without it. */
 const SYNC_TRIES = 5
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
 
 /** What this file holds, or nothing. One that cannot be read is kept for a look. */
 function savedIn(filename: string): Record<string, unknown> {
@@ -103,7 +100,12 @@ export async function readGap(
     const query = { dir: "b", from, to: gap.to, limit: PAGE_EVENTS }
     let answer: unknown
     try {
-      answer = await ask(() => client.doRequest("GET", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages`, query))
+      answer = await ask(async () => {
+        const page: unknown = await client.doRequest("GET", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages`, query)
+        const arrivedMs = Date.now()
+        if (isRecord(page)) stampEventTimes(page.chunk, arrivedMs)
+        return page
+      })
     } catch (error) {
       if (error instanceof LeftForNextStart) throw error
       break
@@ -118,19 +120,13 @@ export async function readGap(
   return { events: newestFirst.slice(0, MAX_GAP_EVENTS).reverse(), whole: false }
 }
 
-/** Each joined room's timeline in a raw sync. */
-function timelines(raw: unknown): Array<[string, Record<string, unknown>]> {
-  const rooms = isRecord(raw) && isRecord(raw.rooms) && isRecord(raw.rooms.join) ? raw.rooms.join : {}
-  return Object.entries(rooms).flatMap(([roomId, room]): Array<[string, Record<string, unknown>]> =>
-    isRecord(room) && isRecord(room.timeline) ? [[roomId, room.timeline]] : [])
-}
-
 /** Has its place stored only after a sync was processed, and goes behind no sync that was not. */
 export class CatchingUpClient extends TypingAwareClient {
   protected override persistTokenAfterSync = true
   override syncingTimeout = 15_000
   seals?: MatrixSeals
   private sealSyncStart?: ReturnType<MatrixSeals["syncStarted"]>
+  protected override timestampFallbacks = new Map<string, number>()
   /** Told of each room's gap before the events behind it are given out. */
   gapFound?: (roomId: string, gap: Gap) => void
   /** Given a room's events when the library cannot process their sync. */
@@ -176,6 +172,7 @@ export class CatchingUpClient extends TypingAwareClient {
       const result = await super.processSync(raw, emitFn)
       if (this.sealSyncStart) this.seals?.syncProcessed(this.sealSyncStart)
       this.failures = 0
+      this.timestampFallbacks.clear()
       processed.resolve(true)
       return result
     } catch (error) {
@@ -187,6 +184,7 @@ export class CatchingUpClient extends TypingAwareClient {
       LogService.error("CatchingUpClient", "A sync could not be processed again and again. Its messages are given out without the library:", error)
       for (const [roomId, { events }] of timelines(raw)) if (Array.isArray(events)) this.unprocessed?.(roomId, events)
       this.failures = 0
+      this.timestampFallbacks.clear()
       processed.resolve(true)
       return undefined
     }
