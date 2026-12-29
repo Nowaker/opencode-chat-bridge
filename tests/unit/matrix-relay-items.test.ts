@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test"
 import { MatrixError } from "matrix-bot-sdk"
 import { MatrixConnector } from "../../connectors/matrix"
+import { RelayError } from "../../src/relay/client"
 import type { OutboxItem } from "../../src/relay/types"
 
 const ROOM = "!room:example.org"
@@ -39,6 +40,162 @@ function item(overrides: Partial<OutboxItem>): OutboxItem {
 }
 
 const refused = new MatrixError({ errcode: "M_FORBIDDEN", error: "whatever the server wrote", retry_after_ms: 0 }, 403)
+
+function outage(failure: object, probe: (attempt: number, signal: AbortSignal, redirect?: RequestRedirect) => Promise<Response>, options: { lostResponse?: boolean; relayFailure?: RelayError; probeTimeoutMs?: number; maxWaitMs?: number; failedSends?: number } = {}) {
+  const connector = new MatrixConnector()
+  const ending: AbortController = Reflect.get(connector, "ending")
+  const items = ["one", "two"].map((id) => item({ kind: "reply", text: id, outboxId: id, txnId: id }))
+  const steps: string[] = []
+  const logs: string[] = []
+  const events = new Map<string, string>()
+  const record = (id: string) => {
+    const event = events.get(id) ?? `$${id}`
+    events.set(id, event)
+    return event
+  }
+  let polls = 0
+  let probes = 0
+  let failedSends = options.failedSends ?? 1
+  const finalPoll = failedSends + 2
+  const fetchProbe = spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    expect(String(url)).toBe("https://matrix.example.org/_matrix/client/versions")
+    expect(init?.credentials).toBe("omit")
+    expect(init?.headers).toBeUndefined()
+    if (!init?.signal) throw new Error("expected a cancellable probe")
+    steps.push("probe")
+    return probe(++probes, init.signal, init.redirect)
+  })
+  Object.assign(connector, {
+    homeserver: "https://matrix.example.org",
+    outboxProbeTimeoutMs: options.probeTimeoutMs ?? 20,
+    outboxProbeMaxPauseMs: 1,
+    outboxRecoveryMaxWaitMs: options.maxWaitMs ?? 60_000,
+    log: (line: string) => logs.push(line),
+    logError: (line: string) => logs.push(line),
+    matrix: { doRequest: async (method: string, path: string) => {
+      if (method !== "PUT") ending.abort()
+      expect(method).toBe("PUT")
+      const id = path.split("/").at(-1) ?? ""
+      steps.push(`send ${id}`)
+      if (failedSends > 0) {
+        failedSends--
+        if (options.lostResponse) record(id)
+        throw failure
+      }
+      return { event_id: record(id) }
+    } },
+    relay: {
+      outbox: async () => {
+        steps.push("poll")
+        if (++polls === finalPoll) ending.abort()
+        return { items: ending.signal.aborted ? [] : items, typingRooms: [] }
+      },
+      ack: async (id: string, event: string) => {
+        steps.push(`ack ${id} ${event}`)
+        if (options.relayFailure) throw options.relayFailure
+      },
+      nack: async (id: string, _error: string, definite: boolean) => {
+        steps.push(`nack ${id} ${definite}`)
+        if (options.relayFailure) throw options.relayFailure
+      },
+    },
+  })
+  const run: Promise<void> = Reflect.get(connector, "runRelayOutbox").call(connector)
+  return { run: run.finally(() => fetchProbe.mockRestore()), connector, ending, steps, logs, events }
+}
+
+const gateway = { statusCode: 502 }
+const connectionRefused = { code: "ECONNREFUSED" }
+
+test.each([connectionRefused, gateway])("outbox stops claiming on %j and resumes in order", async (failure) => {
+  const { run, steps, events, logs, ending } = outage(failure, async (attempt) => {
+    if (attempt === 1) return new Response(null, { status: 502 })
+    return Response.json({ versions: ["v1.11"] })
+  }, { lostResponse: failure === gateway })
+  try {
+    await run
+    expect(steps).toEqual(["poll", "send one", "nack one false", "nack two false", "probe", "probe", "poll", "send one", "ack one $one", "send two", "ack two $two", "poll"])
+    expect([...events]).toEqual([["one", "$one"], ["two", "$two"]])
+    expect(logs.filter((line) => line.includes("homeserver"))).toHaveLength(2)
+  } finally {
+    ending.abort()
+  }
+})
+
+test("a send timeout pauses claims through stalled probe headers and shutdown cancels the next probe", async () => {
+  const entered = Promise.withResolvers<void>()
+  const signals: AbortSignal[] = []
+  const { run, connector, ending, steps } = outage({ code: "ETIMEDOUT" }, async (attempt, signal) => {
+    signals.push(signal)
+    if (attempt === 1) {
+      Object.assign(connector, { outboxProbeTimeoutMs: 60_000 })
+      return new Promise<Response>(() => {})
+    }
+    entered.resolve()
+    return new Promise<Response>(() => {})
+  })
+  try {
+    expect(await Promise.race([entered.promise.then(() => true), run.then(() => false)])).toBe(true)
+    ending.abort()
+    await run
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, true])
+    expect(steps).toEqual(["poll", "send one", "nack one false", "nack two false", "probe", "probe"])
+  } finally {
+    ending.abort()
+  }
+}, 4_000)
+
+test.each([401, 302])("HTTP %i ends the probe wait without waiting for body cancellation", async (status) => {
+  let redirect: RequestRedirect | undefined
+  let cancelled = false
+  const { run, ending, steps } = outage(gateway, async (attempt, _signal, mode) => {
+    if (attempt === 1) return new Response(null, { status: 503 })
+    if (attempt > 2) return Response.json({ versions: ["v1.11"] })
+    redirect = mode
+    return new Response(new ReadableStream({ cancel() { cancelled = true; return new Promise<void>(() => {}) } }), { status })
+  })
+  try {
+    await run
+    expect(steps.slice(4, 8)).toEqual(["probe", "probe", "poll", "send one"])
+    expect(redirect).toBe("manual")
+    expect(cancelled).toBe(true)
+  } finally {
+    ending.abort()
+  }
+})
+
+test("stalled probes cannot stop periodic posts or repeat outage transitions", async () => {
+  const { run, ending, steps, logs } = outage(gateway, () => new Promise<Response>(() => {}), {
+    failedSends: 3, maxWaitMs: 30, probeTimeoutMs: 60_000,
+  })
+  const watchdog = setTimeout(() => ending.abort(), 4_000)
+  try {
+    await run
+    expect(steps.filter((step) => step === "send one")).toHaveLength(4)
+    expect(steps.slice(-5)).toEqual(["send one", "ack one $one", "send two", "ack two $two", "poll"])
+    expect(logs.filter((line) => line.includes("homeserver"))).toEqual([
+      expect.stringContaining("homeserver unavailable"),
+      expect.stringContaining("homeserver reachable again"),
+    ])
+  } finally {
+    clearTimeout(watchdog)
+    ending.abort()
+  }
+})
+
+test("a 429 does not pause outbox claims or the rest of the batch", async () => {
+  const { run, steps } = outage({ statusCode: 429 }, async () => Response.json({}))
+  await run
+  expect(steps.slice(0, 6)).toEqual(["poll", "send one", "nack one false", "send two", "ack two $two", "poll"])
+  expect(steps).not.toContain("probe")
+})
+
+test("relay ACK and nack disconnects do not start a Matrix outage wait", async () => {
+  const { run, steps } = outage(refused, async () => Response.json({}), { relayFailure: new RelayError("relay unavailable", 502) })
+  await run
+  expect(steps.slice(0, 6)).toEqual(["poll", "send one", "nack one true", "send two", "ack two $two", "poll"])
+  expect(steps).not.toContain("probe")
+})
 
 describe("a mark the relay takes back", () => {
   test("is redacted under the item's own transaction, and the redaction acknowledges it", async () => {

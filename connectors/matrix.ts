@@ -249,8 +249,13 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   /** The lines about it that are not posted yet; `false` for one left for the next start. */
   private readonly leftOutLines = new Set<Promise<boolean>>()
   /** The relay's posts being sent right now. */
-  private posting: Promise<void> = Promise.resolve()
+  private posting: Promise<boolean | void> = Promise.resolve()
   private retryDelaysMs = RETRY_DELAYS_MS
+  private readonly homeserver = HOMESERVER
+  private readonly outboxProbeTimeoutMs: number = 10_000
+  private readonly outboxProbeMaxPauseMs: number = 15_000
+  private readonly outboxRecoveryMaxWaitMs: number = 600_000
+  private outboxHomeserverAway = false
   private roomSync: RoomSync | null = null
   private seals: MatrixSeals | null = null
   /** The wait before a message that could not be decrypted is tried once more: its key may have come late. */
@@ -1251,8 +1256,9 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           lastError = ""
         }
         await this.updateTyping(batch.typingRooms)
-        this.posting = this.deliverRelayItems(batch.items)
-        await this.posting
+        const posting = this.deliverRelayItems(batch.items)
+        this.posting = posting
+        if (await posting) await this.waitForOutboxHomeserver()
       } catch (err) {
         const message = errorSummary(err)
         if (message !== lastError) this.logError(`[RELAY] outbox unavailable: ${message}`)
@@ -1262,12 +1268,46 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
   }
 
-  /** Also while stopping: the relay counts what it handed out as on its way, and offers the rest again only after its lease. */
-  private async deliverRelayItems(items: readonly OutboxItem[]): Promise<void> {
-    for (const item of items) await this.deliverRelayItem(item)
+  private async waitForOutboxHomeserver(): Promise<void> {
+    const versionsUrl = `${this.homeserver.replace(/\/+$/, "")}/_matrix/client/versions`
+    const waiting = AbortSignal.any([this.ending.signal, AbortSignal.timeout(this.outboxRecoveryMaxWaitMs)])
+    let delayMs = Math.min(1_000, this.outboxProbeMaxPauseMs)
+    while (!waiting.aborted) {
+      const finished = new AbortController()
+      const timeoutMs = this.outboxProbeTimeoutMs
+      const signal = AbortSignal.any([waiting, finished.signal, AbortSignal.timeout(timeoutMs)])
+      try {
+        const answered = await Promise.race([
+          fetch(versionsUrl, { credentials: "omit", redirect: "manual", signal })
+            .then((response) => {
+              void response.body?.cancel().catch(() => {})
+              return response.status === 429 || failureKind({ statusCode: response.status }) !== "away"
+            }).catch(() => false),
+          pause(timeoutMs, signal),
+        ])
+        if (answered && !signal.aborted) return
+      } finally {
+        finished.abort()
+      }
+      await pause(delayMs, waiting)
+      delayMs = Math.min(delayMs * 2, this.outboxProbeMaxPauseMs)
+    }
   }
 
-  private async deliverRelayItem(item: OutboxItem): Promise<void> {
+  /** Finish already-claimed work during shutdown unless Matrix is away. */
+  private async deliverRelayItems(items: readonly OutboxItem[]): Promise<boolean> {
+    for (const [index, item] of items.entries()) {
+      if (!await this.deliverRelayItem(item)) continue
+      for (const rest of items.slice(index + 1)) {
+        await this.relay!.nack(rest.outboxId, "Matrix homeserver unavailable; not sent", false)
+          .catch((err) => this.logError(`[RELAY] nack of ${rest.outboxId} failed:`, err))
+      }
+      return true
+    }
+    return false
+  }
+
+  private async deliverRelayItem(item: OutboxItem): Promise<boolean> {
     let chatEventId: string
     const deadline = item.kind === "edit" ? AbortSignal.timeout(10_000) : undefined
     const edit: EditSend | undefined = deadline ? { deadline, submitted: false } : undefined
@@ -1283,8 +1323,14 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       // Anything else may have landed; the relay offers it again under the
       // same transaction id, which the homeserver deduplicates.
       const definite = err instanceof NothingToSend || (status !== undefined && status >= 400 && status < 500 && status !== 429)
+      const away = !(err instanceof RelayError) && status !== 429 && failureKind(err) === "away"
       const message = errorSummary(err)
-      this.logError(`[RELAY] post ${item.outboxId} failed${definite ? " (refused)" : ""}: ${message}`)
+      if (away) {
+        if (!this.outboxHomeserverAway) this.logError(`[RELAY] Matrix homeserver unavailable; pausing outbox claims after ${item.outboxId}: ${message}`)
+        this.outboxHomeserverAway = true
+      } else {
+        this.logError(`[RELAY] post ${item.outboxId} failed${definite ? " (refused)" : ""}: ${message}`)
+      }
       const nack = (err instanceof TitleGuardRefused
         ? this.relay!.nack(item.outboxId, message, false, "title-guard")
         : this.relay!.nack(item.outboxId, message, definite))
@@ -1292,12 +1338,17 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       if (!deadline?.aborted) await nack
       // Giving up waiting doesn't call the request back, so the homeserver may still take it.
       else void send.then((late) => this.confirmRelayItem(item, late), () => {})
-      return
+      return away
     } finally {
       deadline?.removeEventListener("abort", expire)
     }
+    if (this.outboxHomeserverAway) {
+      this.outboxHomeserverAway = false
+      this.log("[RELAY] Matrix homeserver reachable again; outbox post succeeded")
+    }
     await this.confirmRelayItem(item, chatEventId)
     if (item.kind === "reaction" && item.redacts) await this.redactRelayReaction(item, item.redacts)
+    return false
   }
 
   private async confirmRelayItem(item: OutboxItem, chatEventId: string): Promise<void> {
