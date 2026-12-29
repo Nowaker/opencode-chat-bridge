@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
+import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test"
+import fs from "fs"
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -95,6 +96,45 @@ describe("the place", () => {
     } finally {
       setSystemTime()
     }
+  })
+
+  test("is flushed to disk before it takes the old one's place, and its folder after, for the first start's time too", async () => {
+    const { box, file, open } = place()
+    const order: string[] = []
+    const realFsync = fs.fsyncSync
+    const realRename = fs.renameSync
+    const flushes = spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+      order.push(fs.fstatSync(fd).isDirectory() ? "flush folder" : "flush file")
+      return realFsync(fd)
+    })
+    const renames = spyOn(fs, "renameSync").mockImplementation((from: fs.PathLike, to: fs.PathLike) => {
+      order.push("rename")
+      return realRename(from, to)
+    })
+    try {
+      const storage = open()
+      await store(storage, "s1")
+    } finally {
+      flushes.mockRestore()
+      renames.mockRestore()
+    }
+    expect(order).toEqual(["flush file", "rename", "flush folder", "flush file", "rename", "flush folder"])
+    expect([open().getSyncToken(), readdirSync(box)]).toEqual(["s1", ["bot-state.json"]])
+    expect(statSync(file).size).toBeGreaterThan(0)
+  })
+
+  test("when the flush fails the old place stays, and nothing is left behind", async () => {
+    const { box, file, open } = place('{"syncToken": "s0"}')
+    const renames = spyOn(fs, "renameSync")
+    const flushes = spyOn(fs, "fsyncSync").mockImplementation(() => { throw new Error("disk gone") })
+    try {
+      await store(open(), "s1")
+      expect(renames).not.toHaveBeenCalled()
+    } finally {
+      flushes.mockRestore()
+      renames.mockRestore()
+    }
+    expect([readdirSync(box), readFileSync(file, "utf8")]).toEqual([["bot-state.json"], '{"syncToken": "s0"}'])
   })
 
   test("stays where it is while something before it is not done", async () => {

@@ -1,5 +1,6 @@
 import fs from "fs"
 import { randomUUID } from "crypto"
+import { dirname } from "path"
 
 export interface MatrixTokenValidation {
   userId: string
@@ -19,14 +20,39 @@ export interface MatrixAccessTokenDependencies {
   log: (message: string) => void
 }
 
-export function writePrivateFileAtomically(filePath: string, content: string): void {
+/**
+ * `durable`: the content is flushed to disk before the rename and the folder after it, so a power cut leaves the old
+ * file or the new one, never an empty one. Off by default: the token write is unchanged.
+ */
+export function writePrivateFileAtomically(filePath: string, content: string, options: { durable?: boolean } = {}): void {
   const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
   try {
-    fs.writeFileSync(temporaryPath, content, { mode: 0o600, flag: "wx" })
+    if (options.durable) writeFlushed(temporaryPath, content)
+    else fs.writeFileSync(temporaryPath, content, { mode: 0o600, flag: "wx" })
     fs.renameSync(temporaryPath, filePath)
+    if (options.durable) flushDirectory(dirname(filePath))
   } catch (error) {
     try { fs.unlinkSync(temporaryPath) } catch {}
     throw error
+  }
+}
+
+function writeFlushed(path: string, content: string): void {
+  const fd = fs.openSync(path, "wx", 0o600)
+  try {
+    fs.writeFileSync(fd, content)
+    fs.fsyncSync(fd)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function flushDirectory(path: string): void {
+  const fd = fs.openSync(path, "r")
+  try {
+    fs.fsyncSync(fd)
+  } finally {
+    fs.closeSync(fd)
   }
 }
 

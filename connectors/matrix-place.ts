@@ -64,14 +64,14 @@ export class SettledPlace extends MemoryStorageProvider {
     }
     super.setSyncToken(null)
     this.firstStartMs = typeof firstStartMs === "number" ? firstStartMs : Date.now()
-    if (this.firstStartMs !== firstStartMs) writePrivateFileAtomically(filename, JSON.stringify({ syncToken: null, firstStartMs: this.firstStartMs }))
+    if (this.firstStartMs !== firstStartMs) writePrivateFileAtomically(filename, JSON.stringify({ syncToken: null, firstStartMs: this.firstStartMs }), { durable: true })
   }
 
   override setSyncToken(place: string | null): void {
     const turn = ++this.newest
     this.settled().then((done) => {
       if (!done || turn < this.stored) return
-      if (place !== this.getSyncToken()) writePrivateFileAtomically(this.filename, JSON.stringify({ syncToken: place }))
+      if (place !== this.getSyncToken()) writePrivateFileAtomically(this.filename, JSON.stringify({ syncToken: place }), { durable: true })
       super.setSyncToken(place)
       this.stored = turn
     }).catch((error) => LogService.error("SettledPlace", "The place could not be stored; the next one will be tried:", error))
