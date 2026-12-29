@@ -127,10 +127,12 @@ export function observeLiveOwner(
   }
 }
 
+export const AI_MESSAGE_BODY_LIMIT = WHATSAPP_MAX_MESSAGE_LENGTH - DEFAULT_AI_PREFIX.length
+
 export function oneAiMessage(value: string): string | undefined {
   const normalized = value.trim()
   const content = normalized.startsWith(DEFAULT_AI_PREFIX) ? normalized.slice(DEFAULT_AI_PREFIX.length).trimStart() : normalized
   if (!content || content === DEFAULT_AI_PREFIX.trim() || content.includes("\0")) return
-  const body = content.slice(0, WHATSAPP_MAX_MESSAGE_LENGTH - DEFAULT_AI_PREFIX.length).replace(/[\uD800-\uDBFF]$/, "")
+  const body = content.slice(0, AI_MESSAGE_BODY_LIMIT).replace(/[\uD800-\uDBFF]$/, "")
   if (body) return `${DEFAULT_AI_PREFIX}${body}`
 }

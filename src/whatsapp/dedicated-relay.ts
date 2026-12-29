@@ -5,7 +5,7 @@ import { isRecord, isSafeInt } from "../otp/guards"
 import { RelayError } from "../relay/client"
 import type { RelayClient } from "../relay/client"
 import type { InboundRequest } from "../relay/types"
-import { observeLiveOwner, oneAiMessage, providerMessageId, REPLY_WINDOW_MS } from "./dedicated-scope"
+import { AI_MESSAGE_BODY_LIMIT, observeLiveOwner, oneAiMessage, providerMessageId, REPLY_WINDOW_MS } from "./dedicated-scope"
 import type { AiParent, LiveScope, Upsert } from "./dedicated-scope"
 import type { ReplyAttempts, ReplyDisposition } from "./dedicated-attempts"
 
@@ -166,7 +166,7 @@ export class DedicatedRelay {
         if ((await entry.taken) === undefined && !signal.aborted) await this.offer(entry)
       }
       try {
-        const response = await polling.outbox("whatsapp", 5_000)
+        const response = await polling.outbox("whatsapp", 5_000, { maxPresentationChars: AI_MESSAGE_BODY_LIMIT })
         if (!Array.isArray(response?.items)) throw new RelayError("invalid outbox envelope")
         if (response.items.length === 0 && !signal.aborted) await Bun.sleep(250)
         for (const item of response.items) {

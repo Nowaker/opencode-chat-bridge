@@ -42,6 +42,7 @@ describe("the relay's answers", () => {
     await client.nack("obx_1", "not sealed", false, "title-guard")
     expect(requests[0]?.url.searchParams.getAll("sealed")).toEqual([place.roomId, "!second:example.org"])
     expect(requests[0]?.url.searchParams.has("private")).toBe(false)
+    expect(requests[0]?.url.searchParams.has("maxPresentationChars")).toBe(false)
     expect(requests[1]?.body).toEqual({ outboxId: "obx_1", error: "not sealed", definite: false, beforeSend: "title-guard" })
   })
   test("one that says it is stopping took nothing: the same as a relay that is not there", async () => {

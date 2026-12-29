@@ -93,9 +93,10 @@ export class RelayClient {
    * `reactions`, `redactions`, `edits`: this connector handles `reaction`, `redaction` or `edit` items; without it the relay never offers them.
    * `stream`: this run of the connector, as in its typing reports.
    * `syncedMs`: the relay has everything that was sent or typed before it; left out until the connector has synced.
+   * `maxPresentationChars`: maximum presented text length, excluding any prefix the connector adds.
    */
   outbox(
-    route: RelayRoute, waitMs: number, options: { reactions?: boolean; redactions?: boolean; edits?: boolean; stream?: string; syncedMs?: number; sealed?: readonly string[] } = {},
+    route: RelayRoute, waitMs: number, options: { reactions?: boolean; redactions?: boolean; edits?: boolean; stream?: string; syncedMs?: number; sealed?: readonly string[]; maxPresentationChars?: number } = {},
   ): Promise<OutboxResponse> {
     const query = new URLSearchParams({ route, waitMs: String(waitMs) })
     if (options.reactions) query.set("reactions", "1")
@@ -103,6 +104,7 @@ export class RelayClient {
     if (options.edits) query.set("edits", "1")
     if (options.stream !== undefined) query.set("stream", options.stream)
     if (options.syncedMs !== undefined) query.set("syncedMs", String(options.syncedMs))
+    if (options.maxPresentationChars !== undefined) query.set("maxPresentationChars", String(options.maxPresentationChars))
     for (const roomId of options.sealed ?? []) query.append("sealed", roomId)
     return this.call("GET", `/v1/outbox?${query}`, undefined, waitMs + 15_000)
   }

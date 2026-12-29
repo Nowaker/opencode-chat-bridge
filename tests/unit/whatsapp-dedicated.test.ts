@@ -25,14 +25,13 @@ const reply: OutboxItem = {
   threadRootId: eventId, text: "ready", kind: "reply", replyBy: postedAt + REPLY_WINDOW_MS,
 }
 
-function fixture() {
+function fixture(polling?: Pick<RelayClient, "outbox">, stop = new AbortController()) {
   const directory = mkdtempSync(join(tmpdir(), "whatsapp-dedicated-test-"))
   const inbox = new Map<string, InboundRequest>()
   const sends: string[] = []
   const statuses: string[] = []
   const settlements: { id: string; definite?: boolean; providerId?: string; uncertain?: true }[] = []
   const offers: OutboxItem[][] = []
-  const stop = new AbortController()
   let relayDown = 0
   let now = postedAt + 10
   let outcome: ReplyDisposition = { kind: "confirmed", providerId: "PROVIDER123" }
@@ -52,7 +51,7 @@ function fixture() {
     },
   }, {
     posts, attempts, now: () => now, status: (status) => statuses.push(status),
-    polling: {
+    polling: polling ?? {
       async outbox() {
         const items = offers.shift()
         if (!items) stop.abort()
@@ -307,6 +306,38 @@ describe("dedicated WhatsApp transport", () => {
     expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] ready`])
     expect(f.settlements).toEqual([{ id: "obx_reply", providerId: "PROVIDER123" }])
   })
+})
+
+test("the dedicated poll advertises room for the AI prefix so a fitted link reaches WhatsApp intact", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wa-budget-wire-"))
+  const path = join(dir, "relay.sock")
+  const stop = new AbortController()
+  const link = "https://example.org/session/example"
+  const fitted = `${"x".repeat(4000 - "[AI] ".length - link.length - 1)} ${link}`
+  const polls: string[] = []
+  const server = Bun.serve({ unix: path, development: false, fetch(request) {
+    const url = new URL(request.url)
+    polls.push(`${request.method} ${url.pathname}`)
+    if (polls.length > 1) {
+      stop.abort()
+      return Response.json({ items: [], typingRooms: [] })
+    }
+    const budget = Number(url.searchParams.get("maxPresentationChars")) || 4096
+    const text = `${"x".repeat(budget - link.length - 1)} ${link}`
+    return Response.json({ items: [{ ...reply, text }], typingRooms: [] })
+  } })
+  try {
+    using f = fixture(new RelayClient(path), stop)
+    const transport = f.connect()
+    await transport.ingest({ type: "notify", messages: [message] })
+    await transport.poll()
+    expect(polls).toEqual(["GET /v1/outbox", "GET /v1/outbox"])
+    expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] ${fitted}`])
+    expect(f.settlements).toEqual([{ id: "obx_reply", providerId: "PROVIDER123" }])
+  } finally {
+    await server.stop(true)
+    rmSync(dir, { recursive: true })
+  }
 })
 
 test("the relay client reports an unknown send over the dedicated Unix socket with the fixed wire reason", async () => {
