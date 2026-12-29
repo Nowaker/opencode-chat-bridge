@@ -32,6 +32,18 @@ describe("a request without an answer", () => {
 })
 
 describe("the relay's answers", () => {
+  test("title proofs use repeated sealed parameters and refusals identify the before-send guard", async () => {
+    const requests: { url: URL; body: unknown }[] = []
+    const client = new RelayClient("/relay.sock", Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: url instanceof Request ? new URL(url.url) : new URL(url), body: typeof init?.body === "string" ? JSON.parse(init.body) : null })
+      return Response.json({ items: [], typingRooms: [] })
+    }, { preconnect: () => {} }))
+    await client.outbox("matrix", 10, { sealed: [place.roomId, "!second:example.org"] })
+    await client.nack("obx_1", "not sealed", false, "title-guard")
+    expect(requests[0]?.url.searchParams.getAll("sealed")).toEqual([place.roomId, "!second:example.org"])
+    expect(requests[0]?.url.searchParams.has("private")).toBe(false)
+    expect(requests[1]?.body).toEqual({ outboxId: "obx_1", error: "not sealed", definite: false, beforeSend: "title-guard" })
+  })
   test("one that says it is stopping took nothing: the same as a relay that is not there", async () => {
     const stopping = relay({ state: "rejected", reason: "relay is stopping" })
     for (const asked of [stopping.inbound(message), stopping.voice(note, new Uint8Array([1])), stopping.typing(typing)]) {

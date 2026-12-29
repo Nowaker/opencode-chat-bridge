@@ -6,7 +6,7 @@ import type { OutboxItem } from "../../src/relay/types"
 const ROOM = "!room:example.org"
 
 /** The connector's own delivery, with a homeserver and a relay that only record. */
-function setup() {
+function setup(titleDelivery?: { allows: () => boolean; encrypt: () => Promise<unknown> }) {
   const requests: Array<{ method: string; path: string; body: unknown }> = []
   const answers: Array<Record<string, unknown> | Error | Promise<Record<string, unknown>>> = []
   const told: unknown[][] = []
@@ -15,6 +15,7 @@ function setup() {
   const connector = new MatrixConnector()
   Object.assign(connector, {
     matrix: {
+      ...(titleDelivery ? { crypto: { isRoomEncrypted: async () => true, encryptRoomEvent: titleDelivery.encrypt } } : {}),
       doRequest: async (method: string, path: string, _query: unknown, body: unknown) => {
         requests.push({ method, path, body })
         firstRequest.resolve()
@@ -23,6 +24,7 @@ function setup() {
         return answer
       },
     },
+    ...(titleDelivery ? { seals: { beforeEncryption: () => ({ stillSealed: titleDelivery.allows, readCurrent: async () => true }) } } : {}),
     relay: {
       ack: async (...args: unknown[]) => { told.push(["ack", ...args]); firstAck.resolve() },
       nack: async (...args: unknown[]) => { told.push(["nack", ...args]) },
@@ -76,6 +78,47 @@ describe("a mark that replaces another", () => {
 })
 
 describe("a post that has to say something else", () => {
+  test("a marked edit without current seal sends nothing and reports a title guard nack", async () => {
+    const { requests, told, deliver } = setup()
+    await deliver(item({ kind: "edit", text: "Private title", titles: true }))
+    expect(requests).toEqual([])
+    expect(told).toEqual([["nack", "obx_1", expect.any(String), false, "title-guard"]])
+  })
+
+  test("a seal revoked during crypto stops the marked edit's PUT", async () => {
+    const entered = Promise.withResolvers<void>()
+    const encrypted = Promise.withResolvers<unknown>()
+    let sealed = true
+    const { requests, told, deliver } = setup({
+      allows: () => sealed,
+      encrypt: () => { entered.resolve(); return encrypted.promise },
+    })
+    const pending = deliver(item({ kind: "edit", text: "Private title", titles: true }))
+    await entered.promise
+    sealed = false
+    encrypted.resolve({ algorithm: "m.megolm.v1.aes-sha2", ciphertext: "test-ciphertext" })
+    await pending
+    expect(requests).toEqual([])
+    expect(told).toEqual([["nack", "obx_1", expect.any(String), false, "title-guard"]])
+  })
+
+  test("a marked reply PUTs ciphertext when sealed; ordinary replies do not need the seal", async () => {
+    const { requests, told, deliver } = setup({
+      allows: () => true,
+      encrypt: async () => ({ algorithm: "m.megolm.v1.aes-sha2", ciphertext: "test-ciphertext" }),
+    })
+    await deliver(item({ kind: "reply", text: "Private title", titles: true }))
+    expect(requests).toEqual([{
+      method: "PUT", path: "/_matrix/client/v3/rooms/!room%3Aexample.org/send/m.room.encrypted/aibr-obx_1",
+      body: { algorithm: "m.megolm.v1.aes-sha2", ciphertext: "test-ciphertext" },
+    }])
+    expect(told).toEqual([["ack", "obx_1", "$event1"]])
+
+    const ordinary = setup({ allows: () => false, encrypt: async () => ({ ciphertext: "test-ciphertext" }) })
+    await ordinary.deliver(item({ kind: "reply", text: "Ordinary" }))
+    expect(ordinary.told).toEqual([["ack", "obx_1", "$event1"]])
+  })
+
   test("a timed-out edit releases ordinary work and retries the same Matrix transaction", async () => {
     const { requests, answers, told, deliver, firstRequest } = setup()
     const deadline = new AbortController()

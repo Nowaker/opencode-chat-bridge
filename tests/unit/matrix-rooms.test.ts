@@ -134,6 +134,19 @@ function setup(clock = { at: 0 }) {
 }
 
 describe("creating rooms", () => {
+  test("every connector-made room starts with closed history, guest access and invitations", () => {
+    const withSpace = registry({ space: "!space:example.org" })
+    for (const kind of ["space", "project", "questions", "line", "dm"] as const) {
+      expect(createOptions({ kind, requestId: kind, name: "room", topic: "" }, withSpace, BOT)).toMatchObject({
+        power_level_content_override: { invite: 100 },
+        initial_state: expect.arrayContaining([
+          { type: "m.room.history_visibility", state_key: "", content: { history_visibility: "joined" } },
+          { type: "m.room.guest_access", state_key: "", content: { guest_access: "forbidden" } },
+        ]),
+      })
+    }
+  })
+
   test("a project room is encrypted at creation, restricted to the Space, and points at it", () => {
     const options = createOptions({ requestId: "project:abc", kind: "project", name: "app", topic: "t" }, registry({ space: "!space:example.org" }), BOT)
     expect(options).toMatchObject({
@@ -144,6 +157,8 @@ describe("creating rooms", () => {
         { type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } },
         { type: "m.space.parent", state_key: "!space:example.org", content: { via: ["example.org"], canonical: true } },
         { type: "m.room.join_rules", state_key: "", content: { join_rule: "restricted", allow: [{ type: "m.room_membership", room_id: "!space:example.org" }] } },
+        { type: "m.room.history_visibility", state_key: "", content: { history_visibility: "joined" } },
+        { type: "m.room.guest_access", state_key: "", content: { guest_access: "forbidden" } },
       ],
     })
     expect(options).not.toHaveProperty("invite")
@@ -159,7 +174,7 @@ describe("creating rooms", () => {
       is_direct: true,
       invite: [OWNER],
       preset: "trusted_private_chat",
-      initial_state: [{ type: "m.room.encryption" }],
+      initial_state: [{ type: "m.room.encryption" }, { type: "m.room.history_visibility" }, { type: "m.room.guest_access" }],
     })
   })
 
@@ -171,9 +186,14 @@ describe("creating rooms", () => {
     expect(relay.createdCalls).toEqual([{ requestId: "line:desk", roomId: "!made1:example.org" }])
     expect(matrix.created).toEqual([{
       name: "Front desk", topic: "t", preset: "private_chat", visibility: "private", invite: [OWNER],
+      room_version: "11",
       creation_content: { [REQUEST_STAMP]: "line:desk" },
       power_level_content_override: { users: { [BOT]: 100, [OWNER]: 100 }, invite: 100 },
-      initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }],
+      initial_state: [
+        { type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } },
+        { type: "m.room.history_visibility", state_key: "", content: { history_visibility: "joined" } },
+        { type: "m.room.guest_access", state_key: "", content: { guest_access: "forbidden" } },
+      ],
     }])
     // Not listed in the Space, and no direct chat.
     expect(matrix.sent).toEqual([])
@@ -361,7 +381,7 @@ describe("the questions room", () => {
     const inSpace = registry({ space: "!space:example.org" })
     expect(createOptions(want, inSpace, BOT)).not.toHaveProperty("invite")
     expect(createOptions({ ...want, invite: true }, inSpace, BOT)).toMatchObject({
-      invite: [OWNER], initial_state: [{ type: "m.room.encryption" }, { type: "m.space.parent" }, { type: "m.room.join_rules" }],
+      invite: [OWNER], initial_state: [{ type: "m.room.encryption" }, { type: "m.space.parent" }, { type: "m.room.join_rules" }, { type: "m.room.history_visibility" }, { type: "m.room.guest_access" }],
     })
   })
 
@@ -372,6 +392,8 @@ describe("the questions room", () => {
         { type: "m.room.encryption" },
         { type: "m.space.parent", state_key: "!space:example.org" },
         { type: "m.room.join_rules", content: { join_rule: "restricted" } },
+        { type: "m.room.history_visibility" },
+        { type: "m.room.guest_access" },
       ],
     })
     const { matrix, relay, sync } = setup()

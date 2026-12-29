@@ -30,9 +30,9 @@
 import type { OwnerMembership, RoomClaimResponse, RoomClaimSource, RoomsResponse, RoomWanted } from "../src/relay/types"
 import { errorSummary } from "./matrix-errors"
 import { OWNER_MEMBERSHIPS } from "../src/relay/types"
+import { CLOSED_GUESTS, CLOSED_HISTORY, MEGOLM, REQUEST_STAMP } from "./matrix-sealed-policy"
 
-/** The creation-content key a created room carries its relay request id under. */
-export const REQUEST_STAMP = "org.vibeterm.request_id"
+export { REQUEST_STAMP } from "./matrix-sealed-policy"
 /** Every owner's membership in every registry room is read again this often; events keep it current in between. */
 const MEMBERSHIP_RESCAN_MS = 5 * 60_000
 /** How often the Space's rooms are read for rooms an owner added there. */
@@ -82,9 +82,14 @@ export interface RoomSyncOptions {
   now(): number
   /** A registry room became one this connector may act in. */
   allowedRoom?(roomId: string): void
+  registryRooms?(rooms: readonly string[], space: string | null): void
 }
 
-const ENCRYPTION = { type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }
+const ENCRYPTION = { type: "m.room.encryption", state_key: "", content: { algorithm: MEGOLM } }
+const CLOSED_STATE = [
+  { type: "m.room.history_visibility", state_key: "", content: CLOSED_HISTORY },
+  { type: "m.room.guest_access", state_key: "", content: CLOSED_GUESTS },
+] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -154,11 +159,14 @@ class RateLimited extends Error {
 
 /** The options a wanted room is created with. */
 export function createOptions(want: RoomWanted, registry: RoomsResponse, botUserId: string): Record<string, unknown> | null {
-  const powerLevels = { users: Object.fromEntries([botUserId, ...registry.owners].map((user) => [user, 100])) }
+  const powerLevels = { invite: 100, users: Object.fromEntries([botUserId, ...registry.owners].map((user) => [user, 100])) }
   const creation = { [REQUEST_STAMP]: want.requestId }
+  // Keep the explicit admin list even when the homeserver defaults to v12.
+  const room_version = "11"
   switch (want.kind) {
     case "space":
       return {
+        room_version,
         name: want.name,
         topic: want.topic,
         preset: "private_chat",
@@ -166,11 +174,13 @@ export function createOptions(want: RoomWanted, registry: RoomsResponse, botUser
         invite: registry.owners,
         creation_content: { ...creation, type: "m.space" },
         power_level_content_override: { ...powerLevels, events_default: 100 },
+        initial_state: [...CLOSED_STATE],
       }
     case "project":
     case "questions": {
       if (registry.space === null) return null
       return {
+        room_version,
         name: want.name,
         topic: want.topic,
         preset: "private_chat",
@@ -186,29 +196,32 @@ export function createOptions(want: RoomWanted, registry: RoomsResponse, botUser
             state_key: "",
             content: { join_rule: "restricted", allow: [{ type: "m.room_membership", room_id: registry.space }] },
           },
+          ...CLOSED_STATE,
         ],
       }
     }
     case "line":
       return {
+        room_version,
         name: want.name,
         topic: want.topic,
         preset: "private_chat",
         visibility: "private",
         invite: registry.owners,
         creation_content: creation,
-        // The preset lets any member invite others.
-        power_level_content_override: { ...powerLevels, invite: 100 },
-        initial_state: [ENCRYPTION],
+        power_level_content_override: powerLevels,
+        initial_state: [ENCRYPTION, ...CLOSED_STATE],
       }
     case "dm":
       return {
+        room_version,
         preset: "trusted_private_chat",
         visibility: "private",
         is_direct: true,
         invite: registry.owners,
         creation_content: creation,
-        initial_state: [ENCRYPTION],
+        power_level_content_override: powerLevels,
+        initial_state: [ENCRYPTION, ...CLOSED_STATE],
       }
   }
 }
@@ -249,6 +262,10 @@ export class RoomSync {
 
   registered(roomId: string): boolean {
     return this.registry?.rooms.some((room) => room.roomId === roomId) === true
+  }
+
+  managed(roomId: string): boolean {
+    return this.registry?.space === roomId || this.registered(roomId)
   }
 
   /** A room for the owner and one session, where every message of the owner's counts. */
@@ -302,6 +319,7 @@ export class RoomSync {
     const before = new Set(this.allowed)
     this.allowed.clear()
     for (const room of registry.rooms) if (room.kind !== "space") this.allowed.add(room.roomId)
+    this.options.registryRooms?.([...this.allowed], registry.space)
     for (const roomId of this.allowed) if (!before.has(roomId)) this.options.allowedRoom?.(roomId)
     this.markLoaded()
   }

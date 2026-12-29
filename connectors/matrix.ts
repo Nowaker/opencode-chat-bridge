@@ -123,6 +123,9 @@ import { CatchingUpClient, readGap, SettledPlace, type Gap } from "./matrix-plac
 import { inviteDecision } from "./matrix-invites"
 import { matrixHtml } from "./matrix-html"
 import { hierarchyNext, RoomSync, spaceChildren, type MatrixRoomsPort } from "./matrix-rooms"
+import { MatrixRoomUpgrades } from "./matrix-room-upgrades"
+import { MatrixSeals } from "./matrix-sealed"
+import { MEGOLM, record } from "./matrix-sealed-policy"
 
 // Relay mode: this container is transport only. Accepted messages go to
 // the vibeterm-channels relay on the host, which prompts a Vibeterm coordinator session,
@@ -176,6 +179,16 @@ class TakenBack extends Error {}
 
 /** A relay item with nothing to ask of the homeserver, now or later. */
 class NothingToSend extends Error {}
+class TitleGuardRefused extends Error {
+  constructor() {
+    super("no current sealed-room proof for an encrypted title post")
+  }
+}
+
+interface EditSend {
+  readonly deadline: AbortSignal
+  submitted: boolean
+}
 
 function sentAt(event: any): number {
   return typeof event?.origin_server_ts === "number" ? event.origin_server_ts : Date.now()
@@ -239,6 +252,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private posting: Promise<void> = Promise.resolve()
   private retryDelaysMs = RETRY_DELAYS_MS
   private roomSync: RoomSync | null = null
+  private seals: MatrixSeals | null = null
   /** The wait before a message that could not be decrypted is tried once more: its key may have come late. */
   private decryptAgainMs = 10_000
   private roomSyncTimer: ReturnType<typeof setInterval> | null = null
@@ -318,6 +332,25 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const matrix = this.syncs ?? new TypingAwareClient(HOMESERVER, accessToken, new SimpleFsStorageProvider(STATE_STORAGE_PATH), cryptoStorage)
     this.matrix = matrix
     const botUserId = await matrix.getUserId()
+    if (this.syncs) {
+      const upgrades = new MatrixRoomUpgrades({
+        bot: botUserId,
+        now: () => performance.now(),
+        configuredRooms: ALLOWED_ROOMS,
+        managed: (roomId) => this.roomSync?.managed(roomId) === true,
+        write: async (roomId, type, content) => { await matrix.sendStateEvent(roomId, type, "", content) },
+        log: (line) => this.log(line),
+      })
+      this.seals = this.syncs.seals = new MatrixSeals({
+        bot: botUserId, owners: ALLOWED_USERS, rooms: ALLOWED_ROOMS,
+        read: (roomId, timeoutMs) => timeoutMs === undefined ? matrix.getRoomState(roomId)
+          : matrix.doRequest("GET", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state`, null, null, timeoutMs),
+        upgrade: upgrades,
+        wall: Date.now,
+        mono: () => performance.now(),
+        log: (line) => this.log(`[ROOMS] ${line}`),
+      })
+    }
     if (this.relay) this.observeTyping(matrix, this.relay, botUserId)
     this.matrix.on("room.invite", (roomId: string, event: unknown) => this.handleInvite(roomId, event, botUserId))
 
@@ -950,6 +983,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       log: (line) => this.log(line),
       now: Date.now,
       allowedRoom: (roomId) => this.typingForwarder?.watch(roomId),
+      registryRooms: (rooms, space) => this.seals?.targets(rooms, space),
     })
   }
 
@@ -1207,7 +1241,11 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     let lastError = ""
     while (!this.stopping) {
       try {
-        const batch = await this.relay!.outbox("matrix", RELAY_OUTBOX_WAIT_MS, { reactions: true, redactions: true, edits: true, stream: this.runId, syncedMs: this.syncedMs() })
+        await this.seals?.waitForReads()
+        if (this.stopping) return
+        const batch = await this.relay!.outbox("matrix", RELAY_OUTBOX_WAIT_MS, {
+          reactions: true, redactions: true, edits: true, stream: this.runId, syncedMs: this.syncedMs(), sealed: this.seals?.advertised(),
+        })
         if (lastError) {
           this.log("[RELAY] outbox reachable again")
           lastError = ""
@@ -1232,10 +1270,11 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private async deliverRelayItem(item: OutboxItem): Promise<void> {
     let chatEventId: string
     const deadline = item.kind === "edit" ? AbortSignal.timeout(10_000) : undefined
+    const edit: EditSend | undefined = deadline ? { deadline, submitted: false } : undefined
     const timedOut = Promise.withResolvers<never>()
-    const expire = () => timedOut.reject(deadline?.reason)
+    const expire = () => timedOut.reject(item.titles === true && !edit?.submitted ? new TitleGuardRefused() : deadline?.reason)
     deadline?.addEventListener("abort", expire, { once: true })
-    const send = this.sendRelayItem(item, deadline)
+    const send = this.sendRelayItem(item, edit)
     try {
       chatEventId = await (deadline ? Promise.race([send, timedOut.promise]) : send)
     } catch (err) {
@@ -1246,7 +1285,9 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       const definite = err instanceof NothingToSend || (status !== undefined && status >= 400 && status < 500 && status !== 429)
       const message = errorSummary(err)
       this.logError(`[RELAY] post ${item.outboxId} failed${definite ? " (refused)" : ""}: ${message}`)
-      const nack = this.relay!.nack(item.outboxId, message, definite)
+      const nack = (err instanceof TitleGuardRefused
+        ? this.relay!.nack(item.outboxId, message, false, "title-guard")
+        : this.relay!.nack(item.outboxId, message, definite))
         .catch((nackErr) => this.logError(`[RELAY] nack of ${item.outboxId} failed:`, nackErr))
       if (!deadline?.aborted) await nack
       // Giving up waiting doesn't call the request back, so the homeserver may still take it.
@@ -1288,7 +1329,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
    * again after a lost acknowledgement returns the first event; the SDK mints a
    * fresh id on every call, which would make that retry a second message.
    */
-  private async sendRelayItem(item: OutboxItem, deadline?: AbortSignal): Promise<string> {
+  private async sendRelayItem(item: OutboxItem, edit?: EditSend): Promise<string> {
+    if (item.titles === true && (item.kind === "reaction" || item.kind === "redaction")) throw new TitleGuardRefused()
     // In cleartext, as Element sends its own reactions: the emoji is a status, never chat content.
     if (item.kind === "reaction") return this.sendRelayEvent(item, "m.reaction", relayReactionContent(item), false)
     if (item.kind === "redaction") {
@@ -1310,7 +1352,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         body: "* (changed)",
         "m.new_content": content,
         "m.relates_to": { rel_type: "m.replace", event_id: item.replyToEventId },
-      }, true, deadline)
+      }, true, edit)
     }
     if (item.threadRootId) {
       content["m.relates_to"] = buildThreadRelation(item.threadRootId, item.replyToEventId || item.threadRootId)
@@ -1322,8 +1364,9 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   /** One event under the item's transaction id, encrypted in an encrypted room unless `encrypt` is false. */
-  private async sendRelayEvent(item: Pick<OutboxItem, "roomId" | "txnId">, type: string, content: Record<string, unknown>, encrypt = true, deadline?: AbortSignal): Promise<string> {
+  private async sendRelayEvent(item: Pick<OutboxItem, "roomId" | "txnId" | "titles">, type: string, content: Record<string, unknown>, encrypt = true, edit?: EditSend): Promise<string> {
     const matrix = this.matrix!
+    const guard = item.titles === true ? this.seals?.beforeEncryption(item.roomId) : undefined
     let eventType = type
     let payload: unknown = content
     if (encrypt && await matrix.crypto?.isRoomEncrypted(item.roomId)) {
@@ -1332,7 +1375,14 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     }
     const path = `/_matrix/client/v3/rooms/${encodeURIComponent(item.roomId)}/send/` +
       `${encodeURIComponent(eventType)}/${encodeURIComponent(item.txnId)}`
-    deadline?.throwIfAborted()
+    if (item.titles === true) {
+      if (!guard || eventType !== "m.room.encrypted" || !record(payload) || payload.algorithm !== MEGOLM ||
+          typeof payload.ciphertext !== "string" || !payload.ciphertext || !await guard.readCurrent(edit?.deadline) ||
+          !guard.stillSealed() || edit?.deadline.aborted) throw new TitleGuardRefused()
+    } else {
+      edit?.deadline.throwIfAborted()
+    }
+    if (edit) edit.submitted = true
     return sentEventId(await matrix.doRequest("PUT", path, null, payload))
   }
 

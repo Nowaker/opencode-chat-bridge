@@ -17,6 +17,7 @@ import { LogService, MemoryStorageProvider, type MatrixClient } from "matrix-bot
 import { writePrivateFileAtomically } from "./matrix-auth"
 import { LeftForNextStart } from "./matrix-patience"
 import { TypingAwareClient } from "./matrix-typing"
+import type { MatrixSeals } from "./matrix-sealed"
 
 /** The most events asked for at once, and how many of a gap are read. */
 const PAGE_EVENTS = 100
@@ -127,6 +128,9 @@ function timelines(raw: unknown): Array<[string, Record<string, unknown>]> {
 /** Has its place stored only after a sync was processed, and goes behind no sync that was not. */
 export class CatchingUpClient extends TypingAwareClient {
   protected override persistTokenAfterSync = true
+  override syncingTimeout = 15_000
+  seals?: MatrixSeals
+  private sealSyncStart?: ReturnType<MatrixSeals["syncStarted"]>
   /** Told of each room's gap before the events behind it are given out. */
   gapFound?: (roomId: string, gap: Gap) => void
   /** Given a room's events when the library cannot process their sync. */
@@ -142,10 +146,17 @@ export class CatchingUpClient extends TypingAwareClient {
     // The library goes on behind a sync it could not process.
     if (this.failures === 0) this.position = token
     await this.roomForMore?.()
-    const raw = await super.doSync(this.position)
-    // It would also go on from nowhere, and that would be stored.
-    if (!isRecord(raw) || typeof raw.next_batch !== "string" || !raw.next_batch) throw new Error("a sync was answered without a new place")
-    return raw
+    this.sealSyncStart = this.seals?.syncStarted()
+    try {
+      const raw = await super.doSync(this.position)
+      // It would also go on from nowhere, and that would be stored.
+      if (!isRecord(raw) || typeof raw.next_batch !== "string" || !raw.next_batch) throw new Error("a sync was answered without a new place")
+      this.seals?.syncReceived(raw)
+      return raw
+    } catch (error) {
+      this.seals?.syncFailed()
+      throw error
+    }
   }
 
   protected override async processSync(
@@ -154,19 +165,21 @@ export class CatchingUpClient extends TypingAwareClient {
   ): Promise<unknown> {
     const processed = Promise.withResolvers<boolean>()
     this.handedOut = processed.promise
-    if (this.position) {
-      for (const [roomId, timeline] of timelines(raw)) {
-        if (timeline.limited !== true) continue
-        const from = typeof timeline.prev_batch === "string" ? timeline.prev_batch : undefined
-        this.gapFound?.(roomId, { from, to: this.position, next: Array.isArray(timeline.events) ? timeline.events[0] : undefined })
-      }
-    }
     try {
+      if (this.position) {
+        for (const [roomId, timeline] of timelines(raw)) {
+          if (timeline.limited !== true) continue
+          const from = typeof timeline.prev_batch === "string" ? timeline.prev_batch : undefined
+          this.gapFound?.(roomId, { from, to: this.position, next: Array.isArray(timeline.events) ? timeline.events[0] : undefined })
+        }
+      }
       const result = await super.processSync(raw, emitFn)
+      if (this.sealSyncStart) this.seals?.syncProcessed(this.sealSyncStart)
       this.failures = 0
       processed.resolve(true)
       return result
     } catch (error) {
+      this.seals?.syncFailed()
       if (++this.failures < SYNC_TRIES) {
         processed.resolve(false)
         throw error

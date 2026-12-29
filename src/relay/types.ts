@@ -135,6 +135,7 @@ export interface OutboxItem {
   /** The event a threaded post names as its in-reply-to fallback; with no thread, the message a top-level post replies to; for an edit, the post it changes. */
   replyToEventId: string
   text: string
+  titles?: true
   /**
    * `attention` is an item of the attention inbox; a reply in its thread
    * answers it. `redaction` takes the bot's reaction `redacts` back and puts
@@ -167,6 +168,7 @@ export interface NackRequest {
   error: string
   /** True when the platform refused the message; false when it may yet go through. */
   definite: boolean
+  beforeSend?: "title-guard"
 }
 
 /**

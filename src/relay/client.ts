@@ -6,6 +6,7 @@ import type {
   InboundRequest,
   InboundResponse,
   InboundState,
+  NackRequest,
   OutboxResponse,
   RelayRoute,
   RoomClaimRequest,
@@ -94,7 +95,7 @@ export class RelayClient {
    * `syncedMs`: the relay has everything that was sent or typed before it; left out until the connector has synced.
    */
   outbox(
-    route: RelayRoute, waitMs: number, options: { reactions?: boolean; redactions?: boolean; edits?: boolean; stream?: string; syncedMs?: number } = {},
+    route: RelayRoute, waitMs: number, options: { reactions?: boolean; redactions?: boolean; edits?: boolean; stream?: string; syncedMs?: number; sealed?: readonly string[] } = {},
   ): Promise<OutboxResponse> {
     const query = new URLSearchParams({ route, waitMs: String(waitMs) })
     if (options.reactions) query.set("reactions", "1")
@@ -102,6 +103,7 @@ export class RelayClient {
     if (options.edits) query.set("edits", "1")
     if (options.stream !== undefined) query.set("stream", options.stream)
     if (options.syncedMs !== undefined) query.set("syncedMs", String(options.syncedMs))
+    for (const roomId of options.sealed ?? []) query.append("sealed", roomId)
     return this.call("GET", `/v1/outbox?${query}`, undefined, waitMs + 15_000)
   }
 
@@ -109,8 +111,8 @@ export class RelayClient {
     await this.call("POST", "/v1/outbox/ack", { outboxId, chatEventId }, 15_000)
   }
 
-  async nack(outboxId: string, error: string, definite: boolean): Promise<void> {
-    await this.call("POST", "/v1/outbox/nack", { outboxId, error, definite }, 15_000)
+  async nack(outboxId: string, error: string, definite: boolean, beforeSend?: NackRequest["beforeSend"]): Promise<void> {
+    await this.call("POST", "/v1/outbox/nack", { outboxId, error, definite, beforeSend } satisfies NackRequest, 15_000)
   }
 
   async markUncertain(outboxId: string): Promise<void> {

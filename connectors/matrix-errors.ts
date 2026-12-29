@@ -32,6 +32,11 @@ function codeOf(error: unknown): string | undefined {
   return typeof code === "string" && NETWORK_CODES.has(code) ? code : undefined
 }
 
+export function matrixRequestSummary(error: unknown): string | undefined {
+  const status = statusOf(error)
+  return [status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599 ? `HTTP ${status}` : undefined, codeOf(error)].filter(Boolean).join(" ") || undefined
+}
+
 /**
  * What a failure says about making the same request again.
  *
@@ -56,8 +61,7 @@ function requestSummary(error: unknown): string | undefined {
   if (error instanceof RelayError) return oneLine(error.message)
   // The encryption library reads answers itself, and quotes what it could not read behind its own words.
   if (error instanceof Error && field(error, "code") === "GenericFailure") return `encryption: ${error.message.split(/[:"`\n]/, 1)[0]}`
-  const status = statusOf(error)
-  return [status === undefined ? undefined : `HTTP ${status}`, codeOf(error)].filter(Boolean).join(" ") || undefined
+  return matrixRequestSummary(error)
 }
 
 /** An error in one line. */
