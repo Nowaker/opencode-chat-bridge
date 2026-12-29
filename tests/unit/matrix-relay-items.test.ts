@@ -326,6 +326,26 @@ describe("a post that has to say something else", () => {
     }
   })
 
+  test("posts readable text without changing the thread relation", async () => {
+    const { requests, deliver } = setup()
+    await deliver(item({ kind: "reply", threadRootId: "$root", text: "## Next steps\n\n- **Check** [the guide](https://example.org)\n- Run `a ** b`\n\n```sh\nprintf '# heading'\n```" }))
+    expect(requests[0]?.body).toMatchObject({
+      body: "Next steps\n\n- Check the guide (https://example.org)\n- Run a ** b\n\nprintf '# heading'",
+      "m.relates_to": { rel_type: "m.thread", event_id: "$root", is_falling_back: true, "m.in_reply_to": { event_id: "$post" } },
+    })
+  })
+
+  test("keeps nested lists and does not repeat visible or oversized link addresses", async () => {
+    const { requests, deliver } = setup()
+    const address = "https://example.org/" + "a".repeat(200)
+    const text = `- **First**\n  - **Nested**\n    - *Deeper*\n  - [Guide][ref] [Again][ref]\n- [https://example.org](https://example.org)\n\n[ref]: ${address}`
+    await deliver(item({ kind: "notice", text }))
+    expect(requests[0]?.body).toMatchObject({
+      msgtype: "m.notice",
+      body: "- First\n  - Nested\n    - Deeper\n  - Guide Again\n- https://example.org",
+    })
+  })
+
   test("is changed in place, under the item's own transaction, and the change acknowledges it", async () => {
     const { requests, told, deliver } = setup()
     await deliver(item({ kind: "edit", text: "**Q1** · Deploy now?" }))
@@ -335,7 +355,7 @@ describe("a post that has to say something else", () => {
       body: {
         msgtype: "m.text",
         body: "* (changed)",
-        "m.new_content": expect.objectContaining({ msgtype: "m.text", body: "**Q1** · Deploy now?" }),
+        "m.new_content": expect.objectContaining({ msgtype: "m.text", body: "Q1 · Deploy now?" }),
         "m.relates_to": { rel_type: "m.replace", event_id: "$post" },
       },
     }])
