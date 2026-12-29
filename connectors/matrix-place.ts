@@ -8,9 +8,8 @@
  * saw it. In relay mode the place is stored only once everything before it is
  * dealt with: the relay has it, or its room was told that it was not passed on.
  *
- * After a crash the relay can therefore get an event twice. It prompts nobody
- * twice for one event id, but looks for an answer first: a typed `Q5 2` that was
- * a prompt while there was no question 5 counts as its answer the second time.
+ * After a crash the relay can therefore get an event twice. It knows a repeat by
+ * its event id, and an event stays what it was taken as first.
  */
 import { existsSync, readFileSync, renameSync } from "node:fs"
 import { LogService, MemoryStorageProvider, type MatrixClient } from "matrix-bot-sdk"
