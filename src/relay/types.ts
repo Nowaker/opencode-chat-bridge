@@ -169,6 +169,7 @@ export interface NackRequest {
   /** True when the platform refused the message; false when it may yet go through. */
   definite: boolean
   beforeSend?: "title-guard"
+  refusalReason?: "reply-window-expired" | "parent-unavailable" | "invalid-item" | "reply-already-answered" | "reply-already-attempted"
 }
 
 /**

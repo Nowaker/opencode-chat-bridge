@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { proto } from "baileys"
 import type { WAMessage, WAMessageKey } from "baileys"
 import { RelayClient, RelayError } from "../../src/relay/client"
-import type { InboundRequest, OutboxItem } from "../../src/relay/types"
+import type { InboundRequest, NackRequest, OutboxItem } from "../../src/relay/types"
 import { ReplyAttempts } from "../../src/whatsapp/dedicated-attempts"
 import type { ReplyDisposition } from "../../src/whatsapp/dedicated-attempts"
 import { AcceptedPosts, DedicatedRelay } from "../../src/whatsapp/dedicated-relay"
@@ -30,7 +30,7 @@ function fixture(polling?: Pick<RelayClient, "outbox">, stop = new AbortControll
   const inbox = new Map<string, InboundRequest>()
   const sends: string[] = []
   const statuses: string[] = []
-  const settlements: { id: string; definite?: boolean; providerId?: string; uncertain?: true }[] = []
+  const settlements: { id: string; definite?: boolean; providerId?: string; uncertain?: true; refusalReason?: NackRequest["refusalReason"] }[] = []
   const offers: OutboxItem[][] = []
   let relayDown = 0
   let now = postedAt + 10
@@ -75,7 +75,9 @@ function fixture(polling?: Pick<RelayClient, "outbox">, stop = new AbortControll
         }
         settlements.push({ id, providerId })
       },
-      async nack(id, _error, definite) { settlements.push({ id, definite }) },
+      async nack(id, _error, definite, _beforeSend, refusalReason) {
+        settlements.push(refusalReason === undefined ? { id, definite } : { id, definite, refusalReason })
+      },
       async markUncertain(id) { settlements.push({ id, uncertain: true }) },
     },
   })
@@ -119,7 +121,7 @@ describe("dedicated WhatsApp transport", () => {
       threadRootId: "", implicit: false, replyBy: postedAt + REPLY_WINDOW_MS,
     }])
     expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] ready`])
-    expect(f.settlements).toEqual([{ id: "obx_reply", providerId: "PROVIDER123" }, { id: "obx_second", definite: true }])
+    expect(f.settlements).toEqual([{ id: "obx_reply", providerId: "PROVIDER123" }, { id: "obx_second", definite: true, refusalReason: "reply-already-answered" }])
   })
 
   const accepted: readonly [string, WAMessage["message"]][] = [
@@ -202,7 +204,7 @@ describe("dedicated WhatsApp transport", () => {
     await transport.deliver({ ...reply, kind: "notice", text: "could not be answered" })
     await transport.deliver({ ...reply, outboxId: "obx_second" })
     expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] could not be answered`])
-    expect(f.settlements).toEqual([{ id: "obx_reply", providerId: "PROVIDER123" }, { id: "obx_second", definite: true }])
+    expect(f.settlements).toEqual([{ id: "obx_reply", providerId: "PROVIDER123" }, { id: "obx_second", definite: true, refusalReason: "reply-already-answered" }])
   })
 
   test("rejects history, requested resends and anything from before the new connection fence", async () => {
@@ -215,15 +217,19 @@ describe("dedicated WhatsApp transport", () => {
   })
 
   test.each([
-    { roomId: "12000000002@g.us" }, { replyToEventId: "UNSEEN", threadRootId: "UNSEEN" }, { threadRootId: "OTHER" },
-    { kind: "attention" }, { replyBy: postedAt + REPLY_WINDOW_MS + 1 },
-  ])("terminally discards unsafe or unbound outbox offers %o", async (override) => {
+    [{ roomId: "12000000002@g.us" }, "invalid-item"],
+    [{ replyToEventId: "UNSEEN", threadRootId: "UNSEEN" }, "parent-unavailable"],
+    [{ threadRootId: "OTHER" }, "invalid-item"],
+    [{ kind: "attention" }, "invalid-item"],
+    [{ text: "   " }, "invalid-item"],
+    [{ replyBy: postedAt + REPLY_WINDOW_MS + 1 }, "parent-unavailable"],
+  ] as const)("terminally discards unsafe or unbound outbox offers %o", async (override, refusalReason) => {
     using f = fixture()
     const transport = f.connect()
     await transport.ingest({ type: "notify", messages: [message] })
     await transport.deliver({ ...reply, ...override })
     expect(f.sends).toEqual([])
-    expect(f.settlements).toEqual([{ id: "obx_reply", definite: true }])
+    expect(f.settlements).toEqual([{ id: "obx_reply", definite: true, refusalReason }])
   })
 
   test("refuses a reply at the ten-minute deadline", async () => {
@@ -233,6 +239,7 @@ describe("dedicated WhatsApp transport", () => {
     f.expire()
     await transport.deliver(reply)
     expect(f.sends).toEqual([])
+    expect(f.settlements).toEqual([{ id: "obx_reply", definite: true, refusalReason: "reply-window-expired" }])
   })
 
   test.each(["!oc different text", "edited to ordinary text"])("invalidates a parent when a conflicting live copy has %s", async (conversation) => {
@@ -241,7 +248,7 @@ describe("dedicated WhatsApp transport", () => {
     await transport.ingest({ type: "notify", messages: [message, { ...message, message: { conversation } }] })
     await transport.deliver(reply)
     expect(f.sends).toEqual([])
-    expect(f.settlements).toEqual([{ id: "obx_reply", definite: true }])
+    expect(f.settlements).toEqual([{ id: "obx_reply", definite: true, refusalReason: "parent-unavailable" }])
   })
 
   test("never resubmits an ambiguous attempt when the offer returns after restart", async () => {
@@ -253,8 +260,28 @@ describe("dedicated WhatsApp transport", () => {
     const restarted = f.connect()
     await restarted.ingest({ type: "notify", messages: [message] })
     await restarted.deliver(reply)
+    await restarted.deliver({ ...reply, text: "different" })
     expect(f.sends).toEqual([`${route.aiGroupJid}/${eventId}/${lid}:[AI] ready`])
-    expect(f.settlements).toEqual([{ id: "obx_reply", uncertain: true }, { id: "obx_reply", uncertain: true }])
+    expect(f.settlements).toEqual([{ id: "obx_reply", uncertain: true }, { id: "obx_reply", uncertain: true },
+      { id: "obx_reply", definite: true, refusalReason: "reply-already-attempted" }])
+  })
+
+  test("a competing reservation without a confirmed send proves only an attempt", async () => {
+    using f = fixture()
+    const transport = f.connect()
+    await transport.ingest({ type: "notify", messages: [message] })
+    const submitted = Promise.withResolvers<ReplyDisposition>()
+    f.waitForInvalidation(() => submitted.promise)
+    const first = transport.deliver(reply)
+    const second = transport.deliver({ ...reply, outboxId: "obx_second" })
+    try {
+      await second
+      expect(f.settlements).toEqual([{ id: "obx_second", definite: true, refusalReason: "reply-already-attempted" }])
+      expect(f.sends).toHaveLength(1)
+    } finally {
+      submitted.resolve({ kind: "confirmed", providerId: "PROVIDER123" })
+      await first
+    }
   })
 
   test("an answer that could not leave goes out when the relay offers it again", async () => {
@@ -293,7 +320,7 @@ describe("dedicated WhatsApp transport", () => {
     await delivery
     await transport.deliver(reply)
     expect(f.sends).toHaveLength(1)
-    expect(f.settlements).toEqual([{ id: "obx_reply", definite: false }, { id: "obx_reply", definite: true }])
+    expect(f.settlements).toEqual([{ id: "obx_reply", definite: false }, { id: "obx_reply", definite: true, refusalReason: "parent-unavailable" }])
   })
 
   test("repeats only the relay ACK after losing it and restarting", async () => {

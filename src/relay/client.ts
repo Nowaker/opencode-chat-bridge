@@ -113,8 +113,8 @@ export class RelayClient {
     await this.call("POST", "/v1/outbox/ack", { outboxId, chatEventId }, 15_000)
   }
 
-  async nack(outboxId: string, error: string, definite: boolean, beforeSend?: NackRequest["beforeSend"]): Promise<void> {
-    await this.call("POST", "/v1/outbox/nack", { outboxId, error, definite, beforeSend } satisfies NackRequest, 15_000)
+  async nack(outboxId: string, error: string, definite: boolean, beforeSend?: NackRequest["beforeSend"], refusalReason?: NackRequest["refusalReason"]): Promise<void> {
+    await this.call("POST", "/v1/outbox/nack", { outboxId, error, definite, beforeSend, refusalReason } satisfies NackRequest, 15_000)
   }
 
   async markUncertain(outboxId: string): Promise<void> {

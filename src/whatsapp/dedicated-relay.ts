@@ -4,12 +4,14 @@ import type { WAMessageKey } from "baileys"
 import { isRecord, isSafeInt } from "../otp/guards"
 import { RelayError } from "../relay/client"
 import type { RelayClient } from "../relay/client"
-import type { InboundRequest } from "../relay/types"
+import type { InboundRequest, NackRequest } from "../relay/types"
 import { AI_MESSAGE_BODY_LIMIT, observeLiveOwner, oneAiMessage, providerMessageId, REPLY_WINDOW_MS } from "./dedicated-scope"
 import type { AiParent, LiveScope, Upsert } from "./dedicated-scope"
 import type { ReplyAttempts, ReplyDisposition } from "./dedicated-attempts"
 
 type RelayPort = Pick<RelayClient, "inbound" | "ack" | "nack" | "markUncertain">
+type RefusalReason = NonNullable<NackRequest["refusalReason"]>
+type Settlement = ReplyDisposition | { readonly kind: "refused"; readonly refusalReason: RefusalReason }
 type RelayPolling = Pick<RelayClient, "outbox">
 type DeliveryStatus = "inbound-error" | "outbox-error" | "relay-settlement-error" | "reply-uncertain" | "parent-capacity" | "post-ignored" | "post-unreadable"
 type RelaySession = {
@@ -113,12 +115,13 @@ export class DedicatedRelay {
   }
 
   /** `definite`: a refusal that another offer of the same answer cannot change. */
-  private async settle(id: string, disposition: ReplyDisposition = { kind: "refused" }, definite = true): Promise<void> {
+  private async settle(id: string, disposition: Settlement = { kind: "refused" }, definite = true): Promise<void> {
     const { relay, status } = this.dependencies
     try {
       switch (disposition.kind) {
         case "confirmed": await relay.ack(id, disposition.providerId); break
-        case "refused": await relay.nack(id, "dedicated transport refused before submission", definite); break
+        case "refused": await relay.nack(id, "dedicated transport refused before submission", definite, undefined,
+          "refusalReason" in disposition ? disposition.refusalReason : undefined); break
         case "uncertain": await relay.markUncertain(id); break
         default: disposition satisfies never
       }
@@ -128,6 +131,12 @@ export class DedicatedRelay {
     }
   }
 
+  private settleAttempt(id: string, fingerprint: string, prior: ReturnType<ReplyAttempts["prior"]>): Promise<void> {
+    if (prior?.outbox === fingerprint) return this.settle(id, prior.disposition)
+    return this.settle(id, { kind: "refused", refusalReason: prior?.disposition.kind === "confirmed"
+      ? "reply-already-answered" : "reply-already-attempted" })
+  }
+
   async deliver(value: unknown): Promise<void> {
     if (!isRecord(value) || !outboxId(value.outboxId)) return
     const { outboxId: id, roomId, replyToEventId, threadRootId, replyBy, kind, text } = value
@@ -135,17 +144,30 @@ export class DedicatedRelay {
     const { attempts, now, posts, status } = this.dependencies
     // A notice is the relay's own word that a post failed for good. It takes the place of the reply.
     if ((kind !== "reply" && kind !== "notice") || roomId !== scope.route.aiGroupJid || !providerMessageId(replyToEventId) ||
-        threadRootId !== replyToEventId || !isSafeInt(replyBy) || typeof text !== "string") return this.settle(id)
+        threadRootId !== replyToEventId || !isSafeInt(replyBy) || typeof text !== "string") {
+      return this.settle(id, { kind: "refused", refusalReason: "invalid-item" })
+    }
     const formatted = oneAiMessage(text)
-    if (!formatted) return this.settle(id)
+    if (!formatted) return this.settle(id, { kind: "refused", refusalReason: "invalid-item" })
     const fingerprint = createHash("sha256").update(JSON.stringify([id, replyBy, formatted])).digest("hex")
     const prior = attempts.prior(roomId, replyToEventId)
-    if (prior) return this.settle(id, prior.outbox === fingerprint ? prior.disposition : undefined)
+    if (prior) return this.settleAttempt(id, fingerprint, prior)
 
     const entry = posts.parents.get(replyToEventId)
-    if (!entry || !(await entry.taken) || posts.parents.get(replyToEventId) !== entry || signal.aborted ||
-        entry.parent.replyBy !== replyBy || replyBy <= now() || replyBy - now() > REPLY_WINDOW_MS) return this.settle(id)
-    if (!attempts.reserve(roomId, replyToEventId, fingerprint)) return this.settle(id)
+    if (signal.aborted) return this.settle(id)
+    const taken = await entry?.taken
+    if (signal.aborted) return this.settle(id)
+    if (entry && (posts.parents.get(replyToEventId) !== entry || entry.parent.replyBy !== replyBy || taken === false)) {
+      return this.settle(id, { kind: "refused", refusalReason: "parent-unavailable" })
+    }
+    const remaining = replyBy - now()
+    if (remaining <= 0) return this.settle(id, { kind: "refused", refusalReason: "reply-window-expired" })
+    if (!entry) return this.settle(id, { kind: "refused", refusalReason: "parent-unavailable" })
+    if (taken === undefined) return this.settle(id)
+    if (remaining > REPLY_WINDOW_MS) return this.settle(id, { kind: "refused", refusalReason: "invalid-item" })
+    if (!attempts.reserve(roomId, replyToEventId, fingerprint)) {
+      return this.settleAttempt(id, fingerprint, attempts.prior(roomId, replyToEventId))
+    }
     const disposition = await sendReply(entry.parent, formatted, AbortSignal.any([signal, entry.validity.signal]))
     switch (disposition.kind) {
       case "confirmed": attempts.confirm(roomId, replyToEventId, disposition.providerId); break
