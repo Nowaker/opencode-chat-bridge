@@ -213,8 +213,10 @@ function leftOutText(events: readonly any[]): string {
 
 /** A time as the owner reads it, such as "Dec 28, 5:31 AM". */
 function localTime(ms: number): string {
-  return new Intl.DateTimeFormat("en-US", { timeZone: config.responseTimeZone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
-    .format(ms).replaceAll("\u202f", " ")
+  const zone = { timeZone: config.responseTimeZone }
+  const date = new Intl.DateTimeFormat("en-US", { ...zone, month: "short", day: "numeric" }).format(ms)
+  const time = new Intl.DateTimeFormat("en-US", { ...zone, hour: "numeric", minute: "2-digit" }).format(ms)
+  return `${date}, ${time}`.replaceAll("\u202f", " ")
 }
 
 export class MatrixConnector extends BaseConnector<RoomSession> {
