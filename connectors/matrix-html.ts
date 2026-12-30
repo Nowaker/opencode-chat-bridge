@@ -20,6 +20,13 @@ function escapeHtml(text: string): string {
 
 const markdown = new Marked({
   renderer: {
+    link({ raw, href, text }: Tokens.Link): string | false {
+      // Bare GFM email links have no authored brackets or angle delimiters.
+      if (raw !== text || href !== `mailto:${text}`) return false
+      const ending = text.slice(text.lastIndexOf("@") + 1).split(".").at(-1) ?? ""
+      if (/^(?:[a-z]{2,}|xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)$/i.test(ending)) return false
+      return escapeHtml(text)
+    },
     html({ text, block }: Tokens.HTML | Tokens.Tag): string {
       const written = text.replace(/\n+$/, "").split(/(<br\s*\/?>)/i)
         .map((part, index) => (index % 2 === 1 ? "<br>" : escapeHtml(part).replaceAll("\n", "<br>"))).join("")
