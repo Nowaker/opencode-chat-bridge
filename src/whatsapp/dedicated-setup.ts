@@ -1,67 +1,105 @@
 import { lstatSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 import type { BaileysEventMap, GroupMetadata } from "baileys"
+import { isRecord } from "../otp/guards"
 import { writePrivateText } from "../otp/private-files"
 import { linkedAccount, loadDedicatedAuth, lockDedicatedAuth } from "./dedicated-auth"
-import { DedicatedRefusal, parseConfig } from "./dedicated-config"
-import type { DedicatedConfig } from "./dedicated-config"
+import { canonicalAccountJid, DedicatedRefusal, isPersonName, parseConfig, readPrivateJson } from "./dedicated-config"
+import type { DedicatedConfig, DeviceGroup } from "./dedicated-config"
 import { disconnect } from "./dedicated-connection"
 import { closeCode, dedicatedProvider, newestVersion } from "./dedicated-provider"
 import type { OpenWire, Provider } from "./dedicated-provider"
-import { bindOwner, familyRosterMatches, otherMember } from "./dedicated-scope"
-import type { BoundOwner } from "./dedicated-scope"
+import { bindOwner, holdsExactly } from "./dedicated-scope"
+import type { Aliases } from "./dedicated-scope"
 
 const CONNECT_TIMEOUT_MS = 60_000
 
-/** Its message is for the operator: names they typed and member counts, never an id. */
+/** Its message is for the operator: names they chose and member counts, never a number or an id. */
 export class SetupRefusal extends Error {
   constructor(message: string, readonly status: 1 | 2 | 3 = 2) {
     super(message)
   }
 }
 
-type GroupNames = { readonly aiGroup: string; readonly familyGroup?: string | undefined }
-
-function named(groups: readonly GroupMetadata[], name: string): GroupMetadata {
-  const label = (value: string): string => value.normalize("NFC").trim()
-  const found = groups.filter(({ subject }) => typeof subject === "string" && label(subject) === label(name))
-  const [group] = found
-  if (group && found.length === 1) return group
-  throw new SetupRefusal(group ? `${found.length} groups are named "${name}". Rename all but the right one.`
-    : `This account is in no group named "${name}" (${groups.length} checked).`)
+type Login = Disposable & {
+  readonly name: string
+  readonly directory: string
+  readonly authDir: string
+  readonly ownerJid: string
+  readonly lid: string
+  readonly aliases: Aliases
+  readonly auth: Awaited<ReturnType<typeof loadDedicatedAuth>>
 }
 
-function chooseGroups(groups: readonly GroupMetadata[], names: GroupNames, owner: BoundOwner, socketPath: string): {
-  readonly config: Pick<DedicatedConfig, "aiGroupJid" | "family">
-  readonly summary: string[]
-} {
-  const ai = named(groups, names.aiGroup)
-  const summary = [`AI group "${names.aiGroup}": ${ai.participants.length} member(s).`]
-  if (names.familyGroup === undefined) return { config: { aiGroupJid: ai.id }, summary }
-
-  const group = named(groups, names.familyGroup)
-  if (group.id === ai.id) throw new SetupRefusal("The AI group and the family group must be two different groups.")
-  const memberJid = otherMember(group, owner)
-  if (!memberJid || group.participants.length !== 2) {
-    throw new SetupRefusal(`"${names.familyGroup}" has ${group.participants.length} member(s). It must hold you and exactly one other person.`)
+function privateDirectory(path: string, what: string): string {
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (!stat?.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o700) {
+    throw new SetupRefusal(`${what} must be your own directory with mode 0700.`)
   }
-  const family = { groupJid: group.id, memberJid, socketPath }
-  if (!familyRosterMatches(group, family, owner)) throw new SetupRefusal(`"${names.familyGroup}" is not an ordinary two-person group.`)
-  return { config: { aiGroupJid: ai.id, family }, summary: [...summary, `Family group "${names.familyGroup}": you and one other person.`] }
+  return realpathSync(path)
+}
+
+/** Which number belongs to which name. */
+function readPeople(root: string): readonly [string, string][] {
+  const wanted = 'people.json must be your own file with mode 0600 and name two people with their numbers: {"anna": "49...", "ben": "49..."}.'
+  let people: unknown
+  try {
+    people = readPrivateJson(join(root, "people.json"))
+  } catch (error) {
+    if (error instanceof Error) throw new SetupRefusal(wanted)
+    throw error
+  }
+  const entries = isRecord(people) ? Object.entries(people) : []
+  const numbers = entries.flatMap(([name, number]): [string, string][] =>
+    isPersonName(name) && typeof number === "string" && /^[1-9]\d{6,14}$/.test(number) ? [[name, number]] : [])
+  if (entries.length !== 2 || numbers.length !== 2 || numbers[0]?.[1] === numbers[1]?.[1]) throw new SetupRefusal(wanted)
+  return numbers
+}
+
+const LOGIN_REFUSALS: Readonly<Record<DedicatedRefusal["code"], (name: string) => string>> = {
+  config: (name) => `The login of "${name}" could not be read.`,
+  credentials: (name) => `"${name}" has no usable linked device. Link that phone with pair-whatsapp.ts first.`,
+  identity: (name) => `The login of "${name}" does not belong to the account it was linked with.`,
+  "auth-locked": (name) => `The login of "${name}" is in use. Stop whatsapp-dedicated.ts or pair-whatsapp.ts first.`,
+}
+
+/** Opens a login and keeps it locked, if it is this person's. */
+async function openLogin(root: string, name: string, number: string): Promise<Login> {
+  const directory = privateDirectory(join(root, name), `The folder "${name}"`)
+  const authDir = join(directory, "whatsapp-linked-auth")
+  try {
+    const lock = lockDedicatedAuth(authDir)
+    try {
+      const ownerJid = linkedAccount(authDir)
+      if (ownerJid !== `${number}@s.whatsapp.net`) throw new SetupRefusal(`The phone linked as "${name}" is not ${name}'s number in people.json.`)
+      const auth = await loadDedicatedAuth({ authDir, ownerJid })
+      const aliases = bindOwner(auth.state.creds.me, ownerJid)
+      const lid = canonicalAccountJid(auth.state.creds.me?.lid)
+      if (!aliases || !lid) throw new DedicatedRefusal("identity")
+      return { name, directory, authDir, ownerJid, lid, aliases, auth, [Symbol.dispose]: () => lock[Symbol.dispose]() }
+    } catch (error) {
+      lock[Symbol.dispose]()
+      throw error
+    }
+  } catch (error) {
+    if (error instanceof DedicatedRefusal) throw new SetupRefusal(LOGIN_REFUSALS[error.code](name))
+    throw error
+  }
 }
 
 /** "outdated" when WhatsApp no longer takes the version this connection announced. */
-async function readGroups(provider: Provider): Promise<GroupMetadata[] | "outdated"> {
+async function readGroups(provider: Provider, name: string): Promise<GroupMetadata[] | "outdated"> {
   const online = Promise.withResolvers<boolean>()
   const update = ({ connection, lastDisconnect, qr }: BaileysEventMap["connection.update"]): void => {
     if (connection === "open") return online.resolve(true)
-    if (qr !== undefined) return online.reject(new DedicatedRefusal("credentials"))
+    if (qr !== undefined) return online.reject(new SetupRefusal(LOGIN_REFUSALS.credentials(name)))
     if (connection !== "close") return
     const reason = disconnect(lastDisconnect?.error)
     if (reason === "outdated") return online.resolve(false)
-    online.reject(reason === "device-removed" ? new SetupRefusal("WhatsApp logged this device out. Link it again.", 3)
+    online.reject(reason === "device-removed" ? new SetupRefusal(`WhatsApp logged the device of "${name}" out. Link it again.`, 3)
       : reason === "transient" ? new SetupRefusal("WhatsApp closed the connection. Try again.", 1)
-      : reason === "refused" ? new SetupRefusal(`WhatsApp refused this client (code ${closeCode(lastDisconnect?.error)}).`) : new DedicatedRefusal("credentials"))
+      : reason === "refused" ? new SetupRefusal(`WhatsApp refused this client (code ${closeCode(lastDisconnect?.error)}).`)
+      : new SetupRefusal(LOGIN_REFUSALS.credentials(name)))
   }
   const timeout = setTimeout(() => online.reject(new SetupRefusal("WhatsApp did not answer in time. Try again.", 1)), CONNECT_TIMEOUT_MS)
   provider.ev.on("connection.update", update)
@@ -74,38 +112,80 @@ async function readGroups(provider: Provider): Promise<GroupMetadata[] | "outdat
   }
 }
 
-function privateRoot(path: string): string {
-  const stat = lstatSync(path, { throwIfNoEntry: false })
-  if (!stat?.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o700) {
-    throw new SetupRefusal("--dir must be your own directory with mode 0700.")
+async function groupNamed(subject: string, { name, ownerJid, auth }: Login, openWire: OpenWire | undefined, newest: typeof newestVersion): Promise<GroupMetadata | undefined> {
+  const connect = dedicatedProvider({ ownerJid }, auth, openWire)
+  let groups = await readGroups(connect(), name)
+  if (groups === "outdated") {
+    const version = await newest()
+    if (version) groups = await readGroups(connect(version), name)
   }
-  return realpathSync(path)
+  if (groups === "outdated") throw new SetupRefusal("WhatsApp refused this client as too old (code 405). Baileys needs an update.")
+  const label = (value: string): string => value.normalize("NFC").trim()
+  const found = groups.filter((group) => typeof group.subject === "string" && label(group.subject) === label(subject))
+  if (found.length > 1) throw new SetupRefusal(`"${name}" is in ${found.length} groups named "${subject}". Rename all but the right one.`)
+  return found[0]
+}
+
+/** What each of the two devices does with the group of this name. */
+async function chooseGroup(subject: string, logins: readonly [Login, Login], openWire: OpenWire | undefined, newest: typeof newestVersion): Promise<{
+  readonly groups: readonly [DeviceGroup | undefined, DeviceGroup | undefined]
+  readonly summary: string
+}> {
+  const [first, second] = logins
+  const mine = await groupNamed(subject, first, openWire, newest)
+  const theirs = await groupNamed(subject, second, openWire, newest)
+  const wanted = "It must hold exactly these two people, or one of them alone."
+  if (!mine && !theirs) throw new SetupRefusal(`Neither "${first.name}" nor "${second.name}" is in a group named "${subject}".`)
+  if (mine && theirs) {
+    if (mine.id !== theirs.id) throw new SetupRefusal(`"${first.name}" and "${second.name}" are each in a group of their own named "${subject}". Rename one of them.`)
+    if (![mine, theirs].every((group) => holdsExactly(group, [first.aliases, second.aliases]))) {
+      throw new SetupRefusal(`"${subject}" is a community or holds somebody else (${mine.participants.length} members). ${wanted}`)
+    }
+    const group = { jid: mine.id, reads: "person" } as const
+    return { groups: [group, group], summary: `Group "${subject}": ${first.name} and ${second.name}.` }
+  }
+  const [group, member] = mine ? [mine, first] as const : [theirs, second] as const
+  if (!group || !holdsExactly(group, [member.aliases])) {
+    throw new SetupRefusal(`"${subject}" holds ${group?.participants.length} members, but not both "${first.name}" and "${second.name}". ${wanted}`)
+  }
+  const alone = { jid: group.id, reads: "account" } as const
+  return { groups: mine ? [alone, undefined] : [undefined, alone], summary: `Group "${subject}": ${member.name} alone.` }
+}
+
+/** Says whether the phone linked as `name` is that person's, without connecting to WhatsApp. */
+export async function checkLogin(rootPath: string, name: string): Promise<string> {
+  const root = privateDirectory(rootPath, "--root")
+  const number = readPeople(root).find(([known]) => known === name)?.[1]
+  if (number === undefined) throw new SetupRefusal(`people.json does not name "${name}".`)
+  using _login = await openLogin(root, name, number)
+  return `The phone linked as "${name}" is the right one.`
 }
 
 /**
- * Write the connector's private config for the device linked in `dir`, looking
- * the groups up by name so that nobody has to find or type a WhatsApp id.
+ * Write the config of both devices. Each one learns the other person's ids from the other login, so that nobody has to
+ * find or type a WhatsApp id.
  */
-export async function configureDedicated(dir: string, names: GroupNames, openWire?: OpenWire, newest = newestVersion): Promise<string[]> {
-  const root = privateRoot(dir)
-  const authDir = join(root, "whatsapp-linked-auth")
-  using _lock = lockDedicatedAuth(authDir)
-  const ownerJid = linkedAccount(authDir)
-  const auth = await loadDedicatedAuth({ authDir, ownerJid })
-  const owner = bindOwner(auth.state.creds.me, ownerJid)
-  if (!owner) throw new DedicatedRefusal("identity")
-  const connect = dedicatedProvider({ ownerJid }, auth, openWire)
-  let groups = await readGroups(connect())
-  if (groups === "outdated") {
-    const version = await newest()
-    if (version) groups = await readGroups(connect(version))
-  }
-  if (groups === "outdated") throw new SetupRefusal("WhatsApp refused this client as too old (code 405). Baileys needs an update.")
-  const { config: chosen, summary } = chooseGroups(groups, names, owner, join(root, "whatsapp-notify", "notify.sock"))
-  const config = parseConfig({
-    authDir, stateDir: join(root, "whatsapp-state"), relaySocketPath: join(root, "whatsapp-relay", "relay.sock"), ownerJid, ...chosen,
+export async function configureDevices(rootPath: string, options: {
+  readonly group?: string | undefined
+  readonly sentLogs: string
+  readonly openWire?: OpenWire
+  readonly newest?: typeof newestVersion
+}): Promise<string[]> {
+  const root = privateDirectory(rootPath, "--root")
+  const [[firstName, firstNumber] = ["", ""], [secondName, secondNumber] = ["", ""]] = readPeople(root)
+  using first = await openLogin(root, firstName, firstNumber)
+  using second = await openLogin(root, secondName, secondNumber)
+  const { groups, summary } = options.group === undefined ? { groups: [undefined, undefined], summary: undefined }
+    : await chooseGroup(options.group, [first, second], options.openWire, options.newest ?? newestVersion)
+  const device = (own: Login, other: Login, group: DeviceGroup | undefined): DedicatedConfig => parseConfig({
+    version: 2, account: own.name, ownerJid: own.ownerJid, person: other.name, personJid: other.ownerJid, personLid: other.lid,
+    ...(group && { group }), messagesTo: "private", authDir: own.authDir, stateDir: join(own.directory, "state"),
+    relaySocketPath: join(own.directory, "relay", "relay.sock"), sentLog: join(options.sentLogs, `${own.name}.jsonl`),
   })
-  const path = join(root, "whatsapp-dedicated.json")
-  writePrivateText(path, `${JSON.stringify(config, null, 2)}\n`)
-  return [...summary, `Saved ${path}. Nothing was sent.`]
+  const configs = [[first, device(first, second, groups[0])], [second, device(second, first, groups[1])]] as const
+  return [...(summary === undefined ? [] : [summary]), ...configs.map(([{ name, directory }, config]) => {
+    const path = join(directory, "device.json")
+    writePrivateText(path, `${JSON.stringify(config, null, 2)}\n`)
+    return `Saved ${path}: the device of "${name}" writes to ${config.person}.`
+  }), "Nothing was sent."]
 }

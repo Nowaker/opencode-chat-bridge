@@ -34,14 +34,10 @@ export interface InboundRequest {
   /**
    * A reply inside a thread that carried no trigger. The relay accepts one
    * only in a thread it already serves, so a stray reply in some other thread
-   * never becomes a prompt.
+   * never becomes a prompt. WhatsApp: a plain message, taken for the answer to
+   * the question `replyToEventId` because nothing else was written since.
    */
   implicit: boolean
-  /**
-   * The last moment the platform accepts an answer, ms since the epoch, when
-   * it has one. The coordinator is told, and the reply carries it.
-   */
-  replyBy?: number
   /**
    * The event a rich reply (Matrix "Reply") answers. A reply to a question or
    * permission the relay posted answers it, as a reply in its thread does.
@@ -143,13 +139,16 @@ export interface OutboxItem {
    * redactions; it is acknowledged with the redaction's own event id. `edit`
    * puts `text` in the place of what the bot's own post `replyToEventId`
    * says, which notifies nobody, and is offered only to a connector that
-   * asked for edits.
+   * asked for edits. `message` is one a session writes on its own account,
+   * which nobody asked for (WhatsApp).
    */
-  kind: "reply" | "notice" | "attention" | "reaction" | "redaction" | "edit"
+  kind: "reply" | "notice" | "message" | "attention" | "reaction" | "redaction" | "edit"
   /** A reaction: the bot's earlier reaction in the same place, to redact once this one is sent. A redaction: the one it takes back. */
   redacts?: string
-  /** The `replyBy` of the message this answers, when it had one. */
-  replyBy?: number
+  /** WhatsApp: the session that wrote it, for the connector's log of what it sent; "" for the relay's own notices. */
+  session?: string
+  /** WhatsApp: an answer is expected, and the person's next message may be it. */
+  asks?: true
 }
 
 export interface OutboxResponse {
@@ -169,7 +168,17 @@ export interface NackRequest {
   /** True when the platform refused the message; false when it may yet go through. */
   definite: boolean
   beforeSend?: "title-guard"
-  refusalReason?: "reply-window-expired" | "parent-unavailable" | "invalid-item" | "reply-already-answered" | "reply-already-attempted"
+  /** WhatsApp: `send-limit` is not to be offered before `retryAt`; `chat-unavailable`: the chat no longer leads to exactly the expected people. */
+  refusalReason?: "send-limit" | "invalid-item" | "chat-unavailable"
+  /** ms since the epoch. */
+  retryAt?: number
+}
+
+/** It may have arrived and is not to be offered again. A reply to `chatEventId`, the id it would have, proves that it did. */
+export interface UncertainRequest {
+  outboxId: string
+  reason: string
+  chatEventId: string
 }
 
 /**

@@ -4,28 +4,27 @@ import { parseArgs } from "node:util"
 import { DedicatedRefusal } from "../src/whatsapp/dedicated-config"
 import { silenceDedicatedConsole } from "../src/whatsapp/dedicated-console"
 
-const USAGE = `Usage: bun --no-env-file scripts/whatsapp-configure.ts --dir PRIVATE_DIR --ai-group NAME [--family-group NAME]
-  Reads the group list of the device linked in PRIVATE_DIR/whatsapp-linked-auth once and writes
-  PRIVATE_DIR/whatsapp-dedicated.json for whatsapp-dedicated.ts. Group names must match exactly.
-  Stop whatsapp-dedicated.ts first. Sends nothing, and prints names and member counts, never ids.
-Exit status: 0 saved; 1 no connection, try again; 2 refused; 3 the device is logged out.
+const SENT_LOGS = "/srv/whatsapp-sent"
+const USAGE = `Usage: bun --no-env-file scripts/whatsapp-configure.ts --root DIR [--group NAME] [--sent-logs DIR]
+       bun --no-env-file scripts/whatsapp-configure.ts --root DIR --check PERSON
+  DIR/people.json (mode 0600) names the two people: {"anna": "49...", "ben": "49..."}. Each has a folder DIR/PERSON
+  with the device linked to their account in DIR/PERSON/whatsapp-linked-auth.
+  Writes DIR/PERSON/device.json for whatsapp-dedicated.ts and for the relay. Stop both connectors first.
+  --group      A group that holds exactly these two people, or one of them alone. Looked up by its exact name, which is
+               the only thing this connects to WhatsApp for. A message that arrives meanwhile is not passed on.
+  --sent-logs  Folder for the log of sent messages (${SENT_LOGS}).
+  --check      Only say whether the phone linked as PERSON is theirs. Neither connects nor writes.
+  Sends nothing, and prints names and member counts, never a number or an id.
+Exit status: 0 saved or right; 1 no connection, try again; 2 refused; 3 a device is logged out.
 `
 
-const UNREADABLE = "The group list could not be read. Try again.\n"
-
-const REFUSALS: Readonly<Record<DedicatedRefusal["code"], string>> = {
-  config: "PRIVATE_DIR has too long a path for the connector's sockets.",
-  credentials: "PRIVATE_DIR/whatsapp-linked-auth holds no usable linked device. Link the phone with pair-whatsapp.ts.",
-  identity: "The linked device does not belong to the account it was paired with.",
-  "auth-locked": "whatsapp-dedicated.ts or pair-whatsapp.ts is using the device. Stop it first.",
-  "family-scope": "The family group could not be verified.",
-}
+const UNREADABLE = "The setup could not be finished. Try again.\n"
 
 async function main(): Promise<number> {
-  let values: { dir?: string; "ai-group"?: string; "family-group"?: string; help?: boolean }
+  let values: { root?: string; group?: string; "sent-logs"?: string; check?: string; help?: boolean }
   try {
     ;({ values } = parseArgs({ options: {
-      dir: { type: "string" }, "ai-group": { type: "string" }, "family-group": { type: "string" }, help: { type: "boolean" },
+      root: { type: "string" }, group: { type: "string" }, "sent-logs": { type: "string" }, check: { type: "string" }, help: { type: "boolean" },
     } }))
   } catch (error) {
     writeSync(2, `${error instanceof Error ? error.message : "Invalid arguments."}\n${USAGE}`)
@@ -35,8 +34,8 @@ async function main(): Promise<number> {
     writeSync(1, USAGE)
     return 0
   }
-  const { dir, "ai-group": aiGroup, "family-group": familyGroup } = values
-  if (!dir || !aiGroup?.trim() || familyGroup?.trim() === "") {
+  const { root, group, check, "sent-logs": sentLogs = SENT_LOGS } = values
+  if (!root || group?.trim() === "" || (check !== undefined && (group !== undefined || values["sent-logs"] !== undefined))) {
     writeSync(2, USAGE)
     return 2
   }
@@ -50,14 +49,21 @@ async function main(): Promise<number> {
   process.once("uncaughtException", unexpected)
   // Requests of Baileys' own may fail as the connection closes. The one that matters here is awaited below.
   process.on("unhandledRejection", () => {})
-  const { configureDedicated, SetupRefusal } = await import("../src/whatsapp/dedicated-setup")
+  const { checkLogin, configureDevices, SetupRefusal } = await import("../src/whatsapp/dedicated-setup")
   try {
-    writeSync(1, `${(await configureDedicated(dir, { aiGroup, familyGroup })).join("\n")}\n`)
+    writeSync(1, `${check === undefined ? (await configureDevices(root, { group, sentLogs })).join("\n") : await checkLogin(root, check)}\n`)
     return 0
   } catch (error) {
-    const known = error instanceof SetupRefusal ? error.message : error instanceof DedicatedRefusal ? REFUSALS[error.code] : undefined
-    writeSync(2, known === undefined ? UNREADABLE : `${known}\n`)
-    return error instanceof SetupRefusal ? error.status : known === undefined ? 1 : 2
+    if (error instanceof SetupRefusal) {
+      writeSync(2, `${error.message}\n`)
+      return error.status
+    }
+    if (error instanceof DedicatedRefusal) {
+      writeSync(2, "DIR or the folder for the log can't be used: both paths must be absolute, without symbolic links and short enough for a socket.\n")
+      return 2
+    }
+    writeSync(2, UNREADABLE)
+    return 1
   }
 }
 

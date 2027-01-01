@@ -16,6 +16,7 @@ import type {
   RoomMemberRequest,
   RoomsResponse,
   TypingRequest,
+  UncertainRequest,
   VoiceRequest,
 } from "./types"
 
@@ -113,12 +114,12 @@ export class RelayClient {
     await this.call("POST", "/v1/outbox/ack", { outboxId, chatEventId }, 15_000)
   }
 
-  async nack(outboxId: string, error: string, definite: boolean, beforeSend?: NackRequest["beforeSend"], refusalReason?: NackRequest["refusalReason"]): Promise<void> {
-    await this.call("POST", "/v1/outbox/nack", { outboxId, error, definite, beforeSend, refusalReason } satisfies NackRequest, 15_000)
+  async nack(outboxId: string, error: string, definite: boolean, beforeSend?: NackRequest["beforeSend"], refusal: Pick<NackRequest, "refusalReason" | "retryAt"> = {}): Promise<void> {
+    await this.call("POST", "/v1/outbox/nack", { outboxId, error, definite, beforeSend, ...refusal } satisfies NackRequest, 15_000)
   }
 
-  async markUncertain(outboxId: string): Promise<void> {
-    await this.call("POST", "/v1/outbox/uncertain", { outboxId, reason: "provider submission unconfirmed" }, 15_000)
+  async markUncertain(outboxId: string, chatEventId: string): Promise<void> {
+    await this.call("POST", "/v1/outbox/uncertain", { outboxId, reason: "provider submission unconfirmed", chatEventId } satisfies UncertainRequest, 15_000)
   }
 
   async typing(request: TypingRequest): Promise<void> {

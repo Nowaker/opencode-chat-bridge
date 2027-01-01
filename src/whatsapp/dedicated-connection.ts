@@ -1,11 +1,11 @@
-import { DisconnectReason, proto } from "baileys"
+import { DisconnectReason } from "baileys"
 import type { BaileysEventMap, WAVersion } from "baileys"
 import { setTimeout as wait } from "node:timers/promises"
 import { isRecord } from "../otp/guards"
 import { DedicatedRefusal } from "./dedicated-config"
-import type { AcceptedPosts } from "./dedicated-relay"
-import type { AiScope, BoundOwner, Upsert } from "./dedicated-scope"
+import type { Upsert } from "./dedicated-inbound"
 import { bindOwner } from "./dedicated-scope"
+import type { Aliases } from "./dedicated-scope"
 import { closeCode, removedDevice } from "./dedicated-provider"
 import type { Provider, ProviderFactory } from "./dedicated-provider"
 
@@ -13,23 +13,17 @@ type Updates = BaileysEventMap
 type Refusal = "refused" | "credentials" | "identity"
 type ConnectionStatus = "online" | "reconnecting" | "device-removed" | Refusal | "operational-error" | `closed-${number}`
 type Closure = "transient" | "outdated" | "device-removed" | Refusal | "stopped" | "operational"
-type Active = {
-  readonly signal: AbortSignal
-  readonly provider: Provider
-}
 type ConnectionOptions = {
-  readonly route: AiScope
+  readonly ownerJid: string
   readonly signal: AbortSignal
   readonly now: () => number
-  readonly posts: Pick<AcceptedPosts, "invalidate" | "clear">
   readonly status: (status: ConnectionStatus) => void
   readonly newestVersion: () => Promise<WAVersion | undefined>
   readonly openProvider: ProviderFactory
-  readonly runLive: (active: Active & { readonly liveSince: number; readonly owner: BoundOwner }) => LiveConnection
-}
-type LiveConnection = {
-  readonly ingest: (upsert: Upsert) => Promise<void>
-  readonly poll: () => Promise<void>
+  /** Every message Baileys hands over, from the first moment of a connection to its last. */
+  readonly ingest: (upsert: Upsert, owner: Aliases) => void
+  /** Sends, until the signal says that the connection is over. */
+  readonly runLive: (live: { readonly provider: Provider; readonly signal: AbortSignal }) => Promise<void>
 }
 
 /**
@@ -54,10 +48,7 @@ async function runConnection(options: ConnectionOptions, version: WAVersion | un
   let open = false
   let drained = false
   let readyAt: number | undefined
-  let live: LiveConnection | undefined
-  let liveOwner: BoundOwner | undefined
-  let polling: Promise<void> | undefined
-  const pendingInbound = new Set<Promise<void>>()
+  let live: Promise<void> | undefined
   const closed = Promise.withResolvers<Closure>()
   function finish(outcome: Closure): void {
     generation.abort()
@@ -76,51 +67,40 @@ async function runConnection(options: ConnectionOptions, version: WAVersion | un
     if (qr !== undefined) return finish("credentials")
     if (connection === "open") open = true
     if (receivedPendingNotifications === true) drained = true
+    // Nothing goes out before what was written meanwhile is in: it may be the answer to an earlier question.
     if (!open || !drained || live) return
-    const owner = bindOwner(provider.user, options.route.ownerJid)
-    if (!owner) return finish("identity")
-    liveOwner = owner
+    if (!bindOwner(provider.user, options.ownerJid)) return finish("identity")
     readyAt = options.now()
     clearTimeout(fenceTimeout)
-    // WhatsApp dates a post to the second.
-    live = options.runLive({ provider, signal, liveSince: readyAt - readyAt % 1_000, owner })
-    polling = live.poll().catch(() => finish("operational"))
+    live = options.runLive({ provider, signal }).catch(() => finish("operational"))
     options.status("online")
   }
 
+  // Baileys has confirmed a message to WhatsApp before it hands it over, and hands over those that waited before it says
+  // that they are all in. So each one counts, also while the connection is opening or closing.
   function upsert(event: Upsert): void {
-    if (!live || !liveOwner || signal.aborted) return
-    const owner = bindOwner(provider.user, options.route.ownerJid)
-    if (!owner || owner.size !== liveOwner.size || ![...liveOwner].every((jid) => owner.has(jid))) return finish("identity")
-    const operation = live.ingest(event).catch(() => finish("operational"))
-    pendingInbound.add(operation)
-    void operation.then(() => pendingInbound.delete(operation))
-  }
-  function deleted(event: Updates["messages.delete"]): void {
-    if ("keys" in event) options.posts.invalidate(event.keys)
-    else if (event.jid === options.route.aiGroupJid) options.posts.clear()
-  }
-  function updated(events: Updates["messages.update"]): void {
-    options.posts.invalidate(events.filter(({ update }) => update.message !== undefined || update.messageStubType === proto.WebMessageInfo.StubType.REVOKE).map(({ key }) => key))
+    const owner = bindOwner(provider.user, options.ownerJid)
+    if (!owner) return finish("identity")
+    try {
+      options.ingest(event, owner)
+    } catch {
+      finish("operational")
+    }
   }
 
   provider.ev.on("connection.update", connection)
   provider.ev.on("messages.upsert", upsert)
-  provider.ev.on("messages.delete", deleted)
-  provider.ev.on("messages.update", updated)
   options.signal.addEventListener("abort", stop, { once: true })
   if (options.signal.aborted) stop()
   const outcome = await closed.promise
   clearTimeout(fenceTimeout)
   options.signal.removeEventListener("abort", stop)
   provider.ev.off("connection.update", connection)
-  provider.ev.off("messages.upsert", upsert)
-  provider.ev.off("messages.delete", deleted)
-  provider.ev.off("messages.update", updated)
   try {
     await provider.close()
   } finally {
-    await Promise.all([polling, ...pendingInbound])
+    provider.ev.off("messages.upsert", upsert)
+    await live
   }
   return { outcome, readyAt }
 }
