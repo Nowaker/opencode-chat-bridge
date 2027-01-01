@@ -132,7 +132,7 @@ describe("what is for the AI", () => {
     ["as a Reply to a person", reply("HUMAN", "see you", "!oc hello"), "hello"],
     ["as a Reply to somebody's status", { extendedTextMessage: { text: "!oc hello", contextInfo: { stanzaId: "STATUS", remoteJid: "status@broadcast", quotedMessage: { conversation: "[AI] x" } } } }, "hello"],
     ["below a picture", { imageMessage: { caption: "!oc what is this" } }, "what is this\n(picture; its content isn't passed on)"],
-    ["longer than a prompt may be", said(`!oc ${"x".repeat(32_001)}`), `${"x".repeat(32_000)}\n(cut here; the whole message has 32001 characters)`],
+    ["as long as one may be", said(`!oc ${"x".repeat(31_900)}`), "x".repeat(31_900)],
   ]
   test.each(command)("a command %s", (_name, content, text) => {
     const f = device()
@@ -140,12 +140,14 @@ describe("what is for the AI", () => {
     expect(f.kept()).toEqual([{ ...base, eventId: "COMMAND", text }])
   })
 
-  test.each(["字", "\n\"", "🔑"])("a long message of %j fits into a request to the relay, and says that it was cut", (letter) => {
+  test.each(["a", "字", "\n\"", "🔑"])("a long message of %j fits into a request to the relay, and says that it was cut", (letter) => {
     const f = device()
-    f.take(message(said(`!oc x${letter.repeat(30_000)}y`)))
+    f.take(message(said(`!oc x${letter.repeat(33_000)}y`)))
     const [request] = f.kept()
     expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThan(65_536)
     expect(request?.text.length).toBeGreaterThan(10_000)
+    // What the relay takes at most, the note included.
+    expect(request?.text.length).toBeLessThanOrEqual(32_000)
     expect(request?.text).toMatch(/\n\(cut here; the whole message has \d+ characters\)$/)
     expect(request?.text.isWellFormed()).toBe(true)
   })
@@ -173,6 +175,14 @@ describe("what is for the AI", () => {
     sent("Q1")
     f.take(message(content, { id: "NEXT" }))
     expect(f.kept()).toEqual([{ ...base, eventId: "NEXT", text, implicit: true, replyToEventId: "Q1" }])
+  })
+
+  test("a long forwarded answer still fits with the word that it was forwarded", () => {
+    const f = device()
+    sent("Q1")
+    f.take(message({ extendedTextMessage: { text: "x".repeat(40_000), contextInfo: { isForwarded: true } } }))
+    expect(f.kept()[0]?.text.startsWith("(forwarded) x")).toBe(true)
+    expect(f.kept()[0]?.text.length).toBeLessThanOrEqual(32_000)
   })
 
   test("a voice message as a Reply", () => {

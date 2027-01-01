@@ -94,7 +94,8 @@ function written(message: WAMessage["message"]): Written | undefined {
   return { typed: caption, other: withheld(name, isRecord(body) ? body.seconds : undefined), context }
 }
 
-const MAX_INBOUND_LENGTH = 32_000
+/** The relay refuses a text over 32,000 characters. The rest is for the note that this one was cut or forwarded. */
+const MAX_INBOUND_LENGTH = 31_900
 /** As JSON. The relay refuses a request over 64 KiB, and most scripts take two or three bytes a letter. */
 const MAX_INBOUND_BYTES = 60_000
 
