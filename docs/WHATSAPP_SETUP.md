@@ -2,6 +2,8 @@
 
 This guide walks you through setting up the WhatsApp connector for OpenCode Chat Bridge.
 
+There are two ways to use WhatsApp here. The connector described first answers on one linked account with a local agent. To let sessions on a host write to two people and get their answers, go to [Two people, one linked device each](#two-people-one-linked-device-each).
+
 ## Overview
 
 The WhatsApp connector uses [Baileys](https://github.com/WhiskeySockets/Baileys), a WebSocket-based library that connects directly to WhatsApp's servers. No browser or Puppeteer is required.
@@ -236,3 +238,71 @@ WhatsApp (via Baileys)
 ```
 
 The connector maintains one ACP session per chat, allowing conversation continuity.
+
+## Two people, one linked device each
+
+Each of two people links one device to their own account. The AI writes to a person from the other person's account, because a message from your own account doesn't ring. The names below are examples; choose your own, in lower case. A host relay has to run next to the connectors (see [FORK_DEVIATIONS.md](FORK_DEVIATIONS.md), section 10), and section 12 there says what the devices read and send.
+
+### 1. Name the two people
+
+```bash
+umask 077
+mkdir -p ~/whatsapp/anna ~/whatsapp/ben
+```
+
+Write `~/whatsapp/people.json` with mode 0600. The numbers have the country code and only digits:
+
+```json
+{ "anna": "15550001111", "ben": "15550002222" }
+```
+
+### 2. Link each phone
+
+Run this in a terminal of your own, not in tmux and not through an agent. It asks for the number and shows a code for WhatsApp > Linked devices > Link a device > Link with phone number instead.
+
+```bash
+bun --no-env-file scripts/pair-whatsapp.ts --auth-dir ~/whatsapp/anna/whatsapp-linked-auth
+bun --no-env-file scripts/whatsapp-configure.ts --root ~/whatsapp --check anna
+```
+
+Then the same for the other person. `--check` doesn't connect and prints only names. If it says that the phone is not that person's, remove the device on that phone under Linked devices, move `whatsapp-linked-auth` away and link again. If linking fails after the phone has accepted the device, remove it there too and run the same command again.
+
+`whatsapp-linked-auth` is as good as the account itself. Keep it out of backups others can read.
+
+### 3. Set both devices up
+
+```bash
+bun --no-env-file scripts/whatsapp-configure.ts --root ~/whatsapp [--group "Group name"] [--sent-logs DIR]
+```
+
+This writes `device.json` for each person, for the connector and the relay. Each device learns the other person's number from the other login. Stop both connectors before you run it again.
+
+- `--group` adds one group, by its exact name. It must hold exactly the two people, and both devices use it, or one of them alone, and only their device does. This connects to WhatsApp for a moment; a message that arrives just then is not passed on.
+- `--sent-logs` is the folder for the log of sent messages, `/srv/whatsapp-sent` unless you name another. Make it yourself: the connector creates the file but never the folder, and sends nothing while the folder is missing.
+- Messages nobody asked for go to the private chat. To send them to a group both people are in, set `messagesTo` to `"group"` in both files.
+
+Exit status: 0 saved, 1 no connection, 2 refused, 3 a device is logged out.
+
+### 4. Run one connector for each person
+
+```bash
+bun --no-env-file scripts/whatsapp-dedicated.ts --config ~/whatsapp/anna/device.json
+```
+
+Exit status: 0 stopped, 1 worth another run, 2 refused, 3 the phone has removed the device. A service must not restart it after 2 or 3. A stop can take up to 30 seconds.
+
+It prints fixed words and never an id or a text. `online` means that the device is logged in and has received everything that waited for it. The others:
+
+| Output | Meaning |
+|---|---|
+| `relay-unreachable` | The relay doesn't answer. Messages for it wait on disk, up to a day. |
+| `inbound-expired` | One of them waited for a day and was given up. |
+| `inbound-not-taken` | The relay refused one. |
+| `send-uncertain` | WhatsApp didn't say whether it took a message. It isn't sent again. |
+| `send-refused` | WhatsApp refused a message. |
+| `send-limit` | A message waits because of the limits. |
+| `sent-log-error` | The log of sent messages can't be written, so nothing is sent. |
+| `outbox-error`, `relay-settlement-error` | A request to the relay failed. It is made again. |
+| `auth-locked` | Another process uses this login. |
+
+If the connector is killed or the machine loses power in the moment a message arrives, that message can be lost, although WhatsApp shows it as delivered.

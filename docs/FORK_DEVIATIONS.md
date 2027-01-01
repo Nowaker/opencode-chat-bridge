@@ -418,23 +418,40 @@ something to create. The path is configuration, never a literal in source.
   - `SECURITY.md`, "OTP Broker", states what this can and cannot prove.
 - This is the fork's own code, not proposed upstream.
 
-## 12. Dedicated WhatsApp linked device
+## 12. WhatsApp for two people, on linked devices of their own
 
-The optional `scripts/whatsapp-dedicated.ts` runner uses Baileys as a separately linked device, with no local agent and no Nativefier or legacy auth import. `scripts/pair-whatsapp.ts --check --auth-dir ABSOLUTE_PATH` checks readiness without connecting, including that the installed Baileys is the one `package.json` asks for; the live command requires a private foreground terminal. Pairing and running share a permanent exclusive lock. Use a fresh private directory named `whatsapp-linked-auth`; neither command accepts unverified credentials from another mode. A link can fail after the phone has accepted it. The phone then lists a device that will not work: remove it there and run the command again, which sets the leftover keys aside.
+`scripts/whatsapp-dedicated.ts` runs a linked device on Baileys, with no local agent. Two people each have one on their account, and each device serves the OTHER person: what the AI writes to Ben leaves from Anna's account, so that Ben's phone rings, and what Ben answers is an ordinary incoming message there. How to link, set up and run them is in [WHATSAPP_SETUP.md](WHATSAPP_SETUP.md), "Two people, one linked device each". This is the fork's own code, not proposed upstream.
 
-After linking, `scripts/whatsapp-configure.ts --dir PRIVATE_DIR --ai-group NAME [--family-group NAME]` connects once, finds the groups by exact name and writes the runner's private config, so nobody has to look up a WhatsApp id. It sends nothing and prints only names and member counts. Until it knows the AI group it lets Baileys decrypt every group message in memory and drops it, because refusing one would lose the sender key it carries. Run it again to add or change a group, then restart the relay and the runner.
+**What a device reads.** Only the private chat with its person and, if one is set up, a pinned group. Baileys is told to refuse every other chat before it decrypts anything, the owner's notes to themselves included. In those two chats these messages of the person's go to the relay, and nothing else:
 
-The host relay's WhatsApp route names that config as its `connectorConfig` and takes the owner, the group and the socket from it. The socket is a host-only one apart from the one the Matrix and Slack containers mount. The runner accepts only live `!oc` text from the bound owner in the pinned AI group; a post made while it was not connected is not answered later. One that comes while the relay is restarting is offered to it again until it is back or the post's ten minutes are over. A post it can't decrypt it asks the sending phone for again. Its output says `post-unreadable` for that, `post-ignored` for a post of the owner's that is no command and `inbound-error` for one the relay did not take at first, with no id or text.
+- a message that starts with `!oc`, as a prompt;
+- a Reply to an AI message, at any time. An AI message is one this device sent, or one whose quoted text starts with `[AI] `, which is how it knows the other device's;
+- a reaction to a message this device sent;
+- the next message after a question, if exactly one question of the last 12 hours is open and nobody has written in that chat since, neither the person nor the owner on their own phone. When it could answer several questions, the device asks which one.
 
-Replies quote the validated parent, carry `[AI] `, and must fit its original ten-minute window; a dropped connection in between does not cost the answer. A post gets one answer, and the relay's notice that the post failed counts as that answer. A durable reservation forbids a second submission after an uncertain result. An answer that is known not to have left, for example because WhatsApp had stopped responding, goes out when the relay offers it again within the window.
+A message that starts with `[AI] ` comes from the other device. It is never taken for a person's. Of a voice message, a picture or a file, only the kind, the length and the caption are passed on. A forwarded `!oc` is somebody else's text and is dropped. Everything that is dropped leaves no trace: no file, no log line, no count.
 
-A phone that can't decrypt a message from the bridge asks for it again and gets it under the same id, if it belongs to someone the message was meant for: the owner for a reply, both members for a notification. That covers the last 100 messages of the running process.
+A group can also belong to one person who is alone in it. Then their own device reads it, and only `!oc` and Replies count there.
 
-Linking, setup and the runner announce the version Baileys was released with. When WhatsApp refuses it (405), each of them tries once more with the version WhatsApp's own web client runs; the runner may do so again after a connection that lasted a minute. The runner logs in again only after that, a dropped line or a server fault. Any other refusal ends it with status 2 and a removed device with status 3; the service must not restart either automatically. Status 1 is worth another run; it also stands for a login that another process still holds, such as a runner that is closing.
+**What a device sends.** Only what the relay offers on that device's own socket, only to the person's number or to the pinned group. Before each message it asks WhatsApp who is there: the number must still belong to the same account, because a number can be given to a stranger, and the group must hold exactly the expected people. One message per item, marked `[AI] `, without a link preview.
 
-Optional family notifications are send-only and require a different pinned group and a fresh exact two-member roster match. `scripts/whatsapp-notify.ts --idempotency-key STABLE_KEY [--link HTTPS_URL]` takes text on stdin and calls a private Unix socket. The same key and normalized message returns the prior receipt or retries only a proven pre-submission refusal; changed content conflicts. `unknown` and `indeterminate` are not reasons to use a new key. A positive server acknowledgement is not proof of recipient delivery. What the members write in that group is decrypted in memory, confirmed to WhatsApp as delivered and dropped: a phone's request for new keys arrives the same way. It never becomes a prompt and is never marked as read. This does not authorize use of other chats or provider-history collection.
+- **Never twice.** The item's row, with the id the message will have, is on disk before anything can leave. An item that comes again is settled from that row. After a crash in between, it stays "may have arrived"; a Reply to it proves that it did, and the relay hears that before it gets the answer. Only a message that surely did not leave can go out again.
+- **Limits.** Baileys is unofficial and these are the two people's own accounts. At most 6 messages an hour and 20 a day that nobody asked for, a minute apart; at most 30 answers and notices an hour and 100 a day. They are constants, counted from the table on disk. When WhatsApp restricts the account (code 463), no message goes out unasked for 24 hours, and if an answer is refused with that code too, nothing does.
+- **The log of sent messages.** One JSON line per message with account, chat, message id, time, kind and session, written and flushed right before the message leaves. Without it nothing is sent. A program that imports the accounts' chats tells by the id which messages the AI wrote. The file holds no text, and nothing may shorten or move it.
 
-`tests/integration/whatsapp-dedicated.test.ts` runs the four scripts as processes against `tests/support/fake-whatsapp.ts`, a local stand-in for WhatsApp and the phones that encrypts for real. Run it after every Baileys update.
+**Presence.** The device never marks a message as read and always reports itself as unavailable. Otherwise WhatsApp takes it for a person at a computer, and the phone stops notifying.
+
+**Connection.** Linking, setup and the runner announce the version Baileys was released with. When WhatsApp refuses it (405), each of them tries once more with the version WhatsApp's own web client runs; the runner may do so again after a connection that lasted a minute. The runner logs in again only after that, a dropped line or a server fault. Any other refusal ends it.
+
+**Known limits.**
+
+- Baileys confirms a message to WhatsApp before it hands it over. What was handed over is on disk at once, and an ordinary stop or a dropped line loses nothing, but a process that is killed in that moment, about a tenth of a second, loses the message.
+- A phone that can't decrypt a message of ours asks for it again. Only the last 100 messages of the running process can be repeated.
+- A message of the person's that stays undecryptable after five tries is lost without a word.
+- Two messages that WhatsApp addresses in different ways, one by number and one by LID, can change places when they arrive in the same moment.
+- Edits and deletions are not followed.
+
+`tests/integration/whatsapp-dedicated.test.ts` runs the real scripts for both people as processes against `tests/support/fake-whatsapp.ts`, a local stand-in for WhatsApp and the phones that encrypts for real. Run it after every Baileys update.
 
 ## Not implemented, deliberately
 
