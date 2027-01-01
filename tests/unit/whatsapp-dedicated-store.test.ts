@@ -37,7 +37,7 @@ function send(at: number, { kind = "message", asks = false, room = chat }: { kin
 describe("what was sent", () => {
   test("a message keeps its id and its state across a restart, and only one without an outcome can be given back", () => {
     const [unknown, arrived] = [send(now), send(now)]
-    store.finish(`obx_${arrived}`, "confirmed")
+    store.learn(arrived, "confirmed", now)
     restart()
     expect(store.sent(`obx_${unknown}`)).toEqual({ outboxId: `obx_${unknown}`, messageId: unknown, state: "sending", told: 0 })
     expect(store.sentAs(chat, arrived)).toMatchObject({ state: "confirmed" })
@@ -51,8 +51,8 @@ describe("what was sent", () => {
 
   test("an answer proves that a message arrived, but takes no refusal back", () => {
     const [unknown, refused] = [send(now), send(now)]
-    store.finish(`obx_${refused}`, "restricted")
-    for (const id of [unknown, refused]) store.arrived(`obx_${id}`)
+    store.learn(refused, "restricted", now)
+    for (const id of [unknown, refused]) store.learn(id, "confirmed", now)
     expect([store.sent(`obx_${unknown}`)?.state, store.sent(`obx_${refused}`)?.state]).toEqual(["confirmed", "restricted"])
   })
 
@@ -86,11 +86,12 @@ describe("limits", () => {
   })
 
   test("a restricted account sends nothing unasked for a day, and no answers either once one was refused", () => {
-    store.finish(`obx_${send(now)}`, "restricted")
+    // WhatsApp took half a minute to say so.
+    store.learn(send(now - 30_000), "restricted", now)
     restart()
     expect(store.held("message", now + 2 * HOUR)).toEqual({ reason: "restricted", until: now + DAY_MS })
     expect(store.held("reply", now + 2 * HOUR)).toBeUndefined()
-    store.finish(`obx_${send(now + 3 * HOUR, { kind: "reply" })}`, "restricted")
+    store.learn(send(now + 3 * HOUR, { kind: "reply" }), "restricted", now)
     for (const kind of ["message", "reply", "notice"] as const) {
       expect(store.held(kind, now + 4 * HOUR)).toEqual({ reason: "restricted", until: now + 3 * HOUR + DAY_MS })
     }
@@ -113,15 +114,21 @@ describe("what a plain message answers", () => {
     send(now - 12 * HOUR, { asks })
     send(now + 2_000, { asks })
     send(now - MINUTE, { asks, room: group })
-    store.finish(`obx_${send(now - MINUTE, { asks })}`, "refused")
+    store.learn(send(now - MINUTE, { asks }), "refused", now)
     const answered = send(now - MINUTE, { asks })
     store.accepted({ ...item, request: { ...request, replyToEventId: answered } })
     expect(store.passQuestions(chat, now).asked).toEqual({ kind: "nothing" })
   })
 
-  test("a message of the same second counts as later, because WhatsApp leaves the milliseconds out", () => {
+  test("nothing within five seconds, when nobody has read the question yet, and nothing after that either", () => {
+    const earlier = send(now - MINUTE, { asks })
     const question = send(now + 900, { asks })
-    expect(store.passQuestions(chat, now).asked).toEqual({ kind: "one", messageId: question })
+    // WhatsApp leaves the milliseconds out, so this one can have been written after the question.
+    expect(store.passQuestions(chat, now)).toEqual({ asked: { kind: "nothing" }, passed: [earlier, question] })
+    expect(store.passQuestions(chat, now + MINUTE).asked).toEqual({ kind: "nothing" })
+    store.reopenQuestions([question])
+    store.accepted({ ...item, request: { ...request, replyToEventId: earlier } })
+    expect(store.passQuestions(chat, now + 6_000).asked).toEqual({ kind: "one", messageId: question })
   })
 
   test("unclear with two open questions, and nothing once somebody wrote after the last of them", () => {

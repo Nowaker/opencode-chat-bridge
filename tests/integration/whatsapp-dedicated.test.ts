@@ -39,11 +39,11 @@ function fakeRelay(directory: string) {
     const server = Bun.serve({
       unix: join(directory, "relay.sock"),
       async fetch(request) {
-        const { pathname } = new URL(request.url)
+        const { pathname, searchParams } = new URL(request.url)
         if (pathname === "/v1/outbox") {
-          const gone = new Promise<void>((resolve) => request.signal.addEventListener("abort", () => resolve(), { once: true }))
-          while (offered.size === 0 && !request.signal.aborted) await Promise.race([waiting.promise, gone])
-          if (request.signal.aborted) return new Response()
+          const over = AbortSignal.any([request.signal, AbortSignal.timeout(Number(searchParams.get("waitMs")))])
+          const done = new Promise<void>((resolve) => over.addEventListener("abort", () => resolve(), { once: true }))
+          while (offered.size === 0 && !over.aborted) await Promise.race([waiting.promise, done])
           waiting = Promise.withResolvers()
           return Response.json({ items: [...offered.values()], typingRooms: [] })
         }
@@ -151,6 +151,9 @@ const replyTo = (id: string, quoted: string, answer: string): proto.IMessage => 
   extendedTextMessage: { text: answer, contextInfo: { stanzaId: id, participant: number(anna), quotedMessage: { conversation: quoted } } },
 })
 
+/** Dated so that the other person has had the time to read the question. */
+const later = { t: String(Math.floor(Date.now() / 1000) + 600) }
+
 test("a link that fails after the phone accepted it says what to do, and the same command works the next time", async () => {
   await using setup = await emptyRoot()
   let failures = 1
@@ -195,7 +198,7 @@ test("a reminder rings on the other phone, each way, and the answers come back t
 
     // WhatsApp names the sender by number in one chat and by LID in another.
     const byNumber = name === "ben"
-    await whatsapp.write(reader, writer, { conversation: "Yes, I have them." }, { id: `PLAIN-${name}`, byNumber })
+    await whatsapp.write(reader, writer, { conversation: "Yes, I have them." }, { id: `PLAIN-${name}`, byNumber, attrs: later })
     await whatsapp.write(reader, writer, { conversation: "See you at eight." }, { id: `PRIVATE-${name}`, byNumber })
     await whatsapp.write(reader, writer, replyTo(ringing.id, "[AI] For", "Both of them."), { id: `REPLY-${name}`, byNumber })
     await relay.posts.first(({ eventId }) => eventId === `REPLY-${name}`)
@@ -235,7 +238,7 @@ test("what was written while the connector was away counts, in its order, and a 
   first.stop()
   expect(await first.exited).toBe(0)
 
-  await whatsapp.write(anna, ben, { conversation: "No, at four." }, { id: "AWAY-1" })
+  await whatsapp.write(anna, ben, { conversation: "No, at four." }, { id: "AWAY-1", attrs: later })
   await whatsapp.write(ben, anna, { conversation: "Fine." }, { id: "AWAY-2" })
   await whatsapp.write(anna, ben, { conversation: "!oc move it to four" }, { id: "AWAY-3" })
   await whatsapp.write(anna, ben, { conversation: "Thanks!" }, { id: "AWAY-4" })
@@ -256,6 +259,26 @@ test("what was written while the connector was away counts, in its order, and a 
   expect(message.extendedTextMessage).toMatchObject({ text: "[AI] Moved.", contextInfo: { stanzaId: "AWAY-3", participant: `${anna.lid}@lid`, quotedMessage: { conversation: "!oc move it to four" } } })
   expect(message.extendedTextMessage?.contextInfo?.remoteJid).toBeFalsy()
   expect(await relay.settled.first((item) => item.outboxId === outboxId)).toMatchObject({ as: "ack" })
+}, 60_000)
+
+test("a reaction answers the message it is on, and a message that could answer two questions is asked about once", async () => {
+  await using setup = await linkedRoot()
+  const { whatsapp, relays: { anna: relay } } = setup
+  const connector = await setup.connect("anna")
+  await connector.online()
+  const ask = async (question: string): Promise<string> => {
+    relay.offer(number(ben), question, { kind: "notice", asks: true })
+    return (await whatsapp.phoneOf(ben).read.first(({ message }) => text(message) === `[AI] ${question}`)).id
+  }
+  const [first, second] = [await ask("Milk?"), await ask("Bread?")]
+  await relay.settled.first(({ chatEventId }) => chatEventId === second)
+  await whatsapp.write(ben, anna, { conversation: "Yes." }, { id: "UNCLEAR", attrs: later })
+  const { message } = await whatsapp.phoneOf(ben).read.first((read) => text(read.message)?.includes("Which of my questions") === true)
+  expect(message.extendedTextMessage?.contextInfo).toMatchObject({ stanzaId: "UNCLEAR", quotedMessage: { conversation: "Yes." } })
+  // A phone names the message it reacts to as its own account sees it.
+  await whatsapp.write(ben, anna, { reactionMessage: { key: { remoteJid: number(anna), fromMe: false, id: first }, text: "👍" } }, { id: "REACTION" })
+  await relay.posts.first(() => true)
+  expect(relay.posts.all).toEqual([{ route: "whatsapp", eventId: "REACTION", roomId: number(ben), threadRootId: "", sender: number(ben), postedAt: expect.any(Number), text: "👍", implicit: false, replyToEventId: first, reaction: true }])
 }, 60_000)
 
 test("a message Baileys has confirmed is never lost, not when the line drops right then and not while it catches up", async () => {
@@ -298,6 +321,24 @@ test("a crash at any point sends nothing twice, and the answer still finds its q
   expect(await relay.settled.first((item) => relay.settled.all.indexOf(item) === 2)).toEqual({ as: "ack", outboxId, chatEventId: id })
   await third.online()
   expect([setup.sent("anna"), setup.log("anna").length]).toEqual([[id], 1])
+}, 60_000)
+
+test("a line that drops before WhatsApp answers leaves no doubt once the phone has the message, in either chat", async () => {
+  await using setup = await linkedRoot([both], both.subject)
+  const { whatsapp, relays: { anna: relay } } = setup
+  const connector = await setup.connect("anna")
+  await connector.online()
+  whatsapp.confirmDeliveries(true)
+  whatsapp.answerMessages(() => {
+    whatsapp.dropConnection(anna)
+    return "nothing"
+  })
+  for (const roomId of [number(ben), both.id]) {
+    const outboxId = relay.offer(roomId, "Did it arrive?", { kind: "notice" })
+    const ack = await relay.settled.first((item) => item.outboxId === outboxId && item.as === "ack")
+    expect(relay.settled.all.filter((item) => item.outboxId === outboxId)[0]).toMatchObject({ as: "uncertain", chatEventId: ack.chatEventId })
+  }
+  expect(setup.sent("anna")).toHaveLength(2)
 }, 60_000)
 
 test("what can't be decrypted is asked for again, by either side", async () => {
@@ -346,8 +387,12 @@ test("nothing from any other chat is decrypted, passed on or mentioned, and a st
   // Somebody else joins the group: nothing of ours goes there any more.
   both.members.push(cleo)
   try {
+    await write("JOINED", cleo, both)
     const outboxId = relay.offer(both.id, "hello", { kind: "reply", replyToEventId: "GROUP" })
     expect(await relay.settled.first(() => true)).toEqual({ as: "nack", outboxId, error: "the group does not hold exactly the expected members", definite: true, refusalReason: "chat-unavailable" })
+    await whatsapp.received.first(({ tag, attrs }) => tag === "receipt" && attrs.id === "JOINED")
+    // Nobody asks the stranger's phone for the message again, and it goes nowhere.
+    expect([receiptsFor(setup, "JOINED"), relay.posts.all.length]).toEqual([["inactive"], 2])
   } finally {
     both.members.pop()
   }

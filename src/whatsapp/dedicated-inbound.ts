@@ -1,3 +1,4 @@
+import { WAMessageStatus } from "baileys"
 import type { BaileysEventMap, WAMessage } from "baileys"
 import { RelayError } from "../relay/client"
 import type { RelayClient } from "../relay/client"
@@ -5,8 +6,8 @@ import type { InboundRequest } from "../relay/types"
 import type { DedicatedConfig } from "./dedicated-config"
 import { observe } from "./dedicated-scope"
 import type { Aliases, Observed } from "./dedicated-scope"
-import { DAY_MS } from "./dedicated-store"
-import type { Asked, DeviceStore } from "./dedicated-store"
+import { DAY_MS, RESTRICTED_CODE, WHICH } from "./dedicated-store"
+import type { Asked, DeviceStore, SentRow } from "./dedicated-store"
 
 export type Upsert = BaileysEventMap["messages.upsert"]
 type InboundStatus = "relay-unreachable" | "inbound-expired" | "inbound-not-taken"
@@ -16,9 +17,6 @@ type Unreadable = { readonly chat: string; readonly asked: Asked; passed: readon
 /** How long an answer waits for the relay to hear of the message it answers, which may be the other device's. */
 const UNKNOWN_MS = 600_000
 const UNKNOWN = "unknown-message"
-
-/** The outbox id of the device's own question which of several questions a message answers. The relay's never hold a colon. */
-export const WHICH = "which:"
 
 /**
  * Decides which messages are for the AI and hands those to the relay. Baileys has told WhatsApp that a message arrived
@@ -47,10 +45,26 @@ export class DedicatedInbound {
     this.arrived.resolve()
   }
 
+  /** A phone has one of this device's messages. After a dropped line or a crash that can be the first word of it. */
+  receipts(updates: BaileysEventMap["message-receipt.update"]): void {
+    const { store, now } = this.dependencies
+    for (const { key } of updates) if (key.fromMe && key.id) store.learn(key.id, "confirmed", now())
+    this.arrived.resolve()
+  }
+
+  /** WhatsApp can also refuse a message after this device has stopped waiting for its answer. */
+  refusals(updates: BaileysEventMap["messages.update"]): void {
+    const { store, now } = this.dependencies
+    for (const { key, update } of updates) {
+      if (!key.fromMe || !key.id || update.status !== WAMessageStatus.ERROR) continue
+      store.learn(key.id, Number(update.messageStubParameters?.[0]) === RESTRICTED_CODE ? "restricted" : "refused", now())
+    }
+  }
+
   private takeOne(message: WAMessage, owner: Aliases): void {
     const { config, dependencies: { store, now } } = this
     const time = now()
-    const observed = observe(message, owner, config, time)
+    const observed = observe(message, owner, config)
     if (!observed || store.has(observed.eventId)) return
     const { chat, eventId, postedAt, participant } = observed
     const earlier = this.unreadable.get(eventId)
@@ -67,14 +81,14 @@ export class DedicatedInbound {
     const read = observed.writer === (toAccount ? "owner" : "person") && postedAt > time - DAY_MS
     const keep = (typed: string, request: Pick<InboundRequest, "text" | "implicit" | "replyToEventId" | "reaction"> | undefined): void => {
       store.keep({ eventId, chat, participant, typed, postedAt, request: request && {
-        route: "whatsapp", eventId, roomId: chat, threadRootId: "", sender: toAccount ? config.ownerJid : config.personJid, postedAt, ...request,
+        route: "whatsapp", eventId, roomId: chat, threadRootId: "", sender: toAccount ? config.ownerJid : config.personJid, postedAt: Math.min(postedAt, time), ...request,
       } })
     }
     if (observed.kind === "reaction") {
       const target = read && !toAccount ? store.sentAs(chat, observed.target) : null
       // A reaction to the device's own question says nothing.
       if (target && !target.outboxId.startsWith(WHICH)) {
-        store.arrived(target.outboxId)
+        store.learn(observed.target, "confirmed", time)
         keep(observed.emoji, { text: observed.emoji, implicit: false, replyToEventId: observed.target, reaction: true })
       }
       return
@@ -87,11 +101,11 @@ export class DedicatedInbound {
 
   private answer({ chat, command, forwarded, reply, text, typed }: Message, asked: Asked,
     keep: (typed: string, request: Pick<InboundRequest, "text" | "implicit" | "replyToEventId"> | undefined) => void): void {
-    const { store } = this.dependencies
+    const { store, now } = this.dependencies
     const own = reply && store.sentAs(chat, reply.eventId)
     // The relay knows nothing of this question, so an answer to it says no more than before.
     if (own?.outboxId.startsWith(WHICH)) return keep(typed, undefined)
-    if (own) store.arrived(own.outboxId)
+    if (own && reply) store.learn(reply.eventId, "confirmed", now())
     if (reply && (own || reply.toAi)) return text ? keep(typed, { text, implicit: false, replyToEventId: reply.eventId }) : undefined
     // A forwarded text is somebody else's.
     if (command) return text && !forwarded ? keep(typed, { text, implicit: false }) : undefined
@@ -112,19 +126,21 @@ export class DedicatedInbound {
     let reachable = true
     while (!signal.aborted) {
       this.arrived = Promise.withResolvers()
-      const item = store.forRelay().find(({ eventId }) => (unknown.get(eventId)?.again ?? 0) <= now())
-      if (!item) {
+      // The relay takes an answer only to a message it knows went out, so it hears that first.
+      const untold = store.untold()
+      const item = untold ? undefined : store.forRelay().find(({ eventId }) => (unknown.get(eventId)?.again ?? 0) <= now())
+      if (!untold && !item) {
         store.forget(now())
         await Promise.race([this.arrived.promise, stopped, ...(unknown.size > 0 ? [pause(5_000)] : [])])
         continue
       }
-      if (item.postedAt <= now() - DAY_MS) {
+      if (item && item.postedAt <= now() - DAY_MS) {
         store.settle(item.eventId)
         status("inbound-expired")
         continue
       }
       // Whether it got through is unknown after a stop. The next run offers it again, and the relay knows its id.
-      const answer = await Promise.race([stopped, this.offer(item)])
+      const answer = await Promise.race([stopped, untold ? this.tell(untold) : item ? this.offer(item.request) : undefined])
       if (answer === "stopped") return
       if (answer === "unreachable") {
         if (reachable) status("relay-unreachable")
@@ -133,6 +149,7 @@ export class DedicatedInbound {
         continue
       }
       reachable = true
+      if (!item) continue
       const since = unknown.get(item.eventId)?.since ?? now()
       if (answer === "unknown" && now() - since < UNKNOWN_MS) {
         unknown.set(item.eventId, { since, again: now() + 5_000 })
@@ -147,18 +164,21 @@ export class DedicatedInbound {
     }
   }
 
-  private async offer({ chat, request }: ReturnType<DeviceStore["forRelay"]>[number]): Promise<"taken" | "refused" | "unknown" | "unreachable"> {
+  private async tell({ outboxId, messageId }: SentRow): Promise<"told" | "unreachable"> {
     const { store, relay } = this.dependencies
     try {
-      // The relay may not have heard that the message this answers went out, for one because this process crashed right after.
-      const parent = request.replyToEventId ? store.sentAs(chat, request.replyToEventId) : null
-      if (parent?.state === "confirmed" && !parent.told) {
-        await relay.ack(parent.outboxId, parent.messageId).catch((error: unknown) => {
-          if (!(error instanceof RelayError) || error.retryable) throw error
-        })
-        store.toldRelay(parent.outboxId)
-      }
-      const { state, reason } = await relay.inbound(request)
+      await relay.ack(outboxId, messageId)
+    } catch (error) {
+      if (!(error instanceof RelayError)) throw error
+      if (error.retryable) return "unreachable"
+    }
+    store.toldRelay(outboxId)
+    return "told"
+  }
+
+  private async offer(request: InboundRequest): Promise<"taken" | "refused" | "unknown" | "unreachable"> {
+    try {
+      const { state, reason } = await this.dependencies.relay.inbound(request)
       return state === "accepted" || state === "duplicate" ? "taken" : state === "rejected" && reason === UNKNOWN ? "unknown" : "refused"
     } catch (error) {
       if (!(error instanceof RelayError)) throw error

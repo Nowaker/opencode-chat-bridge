@@ -74,6 +74,8 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
         newestVersion,
         openProvider: dedicatedProvider({ ownerJid: config.ownerJid, chats: config }, auth),
         ingest: (upsert, owner) => inbound.take(upsert, owner),
+        receipts: (updates) => inbound.receipts(updates),
+        refusals: (updates) => inbound.refusals(updates),
         runLive: ({ provider, signal }) => {
           // Only the long poll ends with the connection. What became of a message still reaches the relay.
           const polling = new RelayClient(config.relaySocketPath, Object.assign(
@@ -101,11 +103,12 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
 
 if (import.meta.main) {
   try {
-    process.exitCode = await main(process.argv.slice(2))
+    // Everything that matters was awaited. Baileys leaves timers behind that would keep the process for half a minute.
+    process.exit(await main(process.argv.slice(2)))
   } catch (error) {
     status(error instanceof DedicatedRefusal ? error.code : "operational-error")
     // The login can be held by a connector that is still closing its connection. Another run may help then, and until the
     // lock is free it never reaches WhatsApp.
-    process.exitCode = error instanceof DedicatedRefusal && error.code !== "auth-locked" ? 2 : 1
+    process.exit(error instanceof DedicatedRefusal && error.code !== "auth-locked" ? 2 : 1)
   }
 }

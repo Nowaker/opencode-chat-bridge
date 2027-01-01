@@ -300,6 +300,9 @@ It prints fixed words and never an id or a text. `online` means that the device 
 | `inbound-not-taken` | The relay refused one. |
 | `send-uncertain` | WhatsApp didn't say whether it took a message. It isn't sent again. |
 | `send-refused` | WhatsApp refused a message. |
+| `recipient-unconfirmed` | WhatsApp didn't say who the number or the group leads to, so nothing was sent. The relay offers the message again. |
+| `chat-unavailable` | The number belongs to another account now, or the group doesn't hold exactly the expected people. Nothing is sent there; run the setup again. |
+| `not-sent` | The line dropped before a message left. The relay offers it again. |
 | `send-limit` | A message waits because of the limits. |
 | `sent-log-error` | The log of sent messages can't be written, so nothing is sent. |
 | `outbox-error`, `relay-settlement-error` | A request to the relay failed. It is made again. |

@@ -1,4 +1,4 @@
-import makeWASocket, { fetchLatestWaWebVersion, generateMessageIDV2, USyncQuery, USyncUser } from "baileys"
+import makeWASocket, { DEFAULT_CONNECTION_CONFIG, fetchLatestWaWebVersion, generateMessageIDV2, USyncQuery, USyncUser } from "baileys"
 import type { AuthenticationCreds, AuthenticationState, BaileysEventEmitter, BinaryNode, CacheStore, Contact, GroupMetadata, proto, SocketConfig, WAMessage, WAMessageKey, WAVersion } from "baileys"
 import { isRecord } from "../otp/guards"
 import { canonicalAccountJid, DedicatedRefusal } from "./dedicated-config"
@@ -41,7 +41,8 @@ export type SendOutcome =
   /** WhatsApp took the message and turned it down. */
   | { readonly kind: "refused"; readonly code: number }
 type NotSendable =
-  | { readonly kind: "not-sent" }
+  /** "unconfirmed": WhatsApp didn't say who the chat leads to. */
+  | { readonly kind: "not-sent" | "unconfirmed" }
   /** The chat no longer leads to exactly the people it should. */
   | { readonly kind: "unavailable"; readonly reason: string }
 export interface Provider {
@@ -60,6 +61,9 @@ type WireSocket = Pick<BaileysSocket, "ev" | "end" | "executeUSyncQuery" | "grou
 }
 export type OpenWire = (options: Parameters<typeof makeWASocket>[0]) => WireSocket
 type Auth = { readonly state: AuthenticationState; readonly saveCreds: () => Promise<void> }
+
+/** A message without content, padded as WhatsApp pads one. */
+const NO_CONTENT = new Uint8Array([1])
 
 class NotSent extends Error {
   constructor() { super("not sent") }
@@ -118,6 +122,8 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       })
       return operationResult
     }
+    /** When a connection ends, Baileys can leave a send or the wait for its answer hanging for half a minute. */
+    const ended = Promise.withResolvers<undefined>()
     let verifiedGroup: GroupMetadata | undefined
     let onEncrypt: ((content: proto.IMessage) => void) | undefined
     let lastSend: Promise<void> = Promise.resolve()
@@ -137,7 +143,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
         // A number can go to a stranger one day. The LID stays with the account.
         const answer = await socket.executeUSyncQuery(new USyncQuery().withLIDProtocol().withUser(new USyncUser().withId(chats.personJid)))
         const lid = answer?.list.find(({ id }) => canonicalAccountJid(id) === chats.personJid)?.lid
-        if (typeof lid !== "string") return { kind: "not-sent" }
+        if (typeof lid !== "string") return { kind: "unconfirmed" }
         if (canonicalAccountJid(lid) !== chats.personLid) return { kind: "unavailable", reason: "the person's number belongs to another account now" }
         return { jid: chats.personJid, is: (jid) => person.has(canonicalAccountJid(jid) ?? ""), readers: new Set([...owner, ...person]) }
       }
@@ -177,11 +183,13 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       // The SDK must encrypt to the same freshly verified members, not to a second unverified lookup.
       verifiedGroup = metadata
       try {
-        const answered = socket.waitForMessage(id, 25_000).catch(() => undefined)
-        await socket.sendMessage(jid, { text, linkPreview: null }, { messageId: id, ...(quoted && {
+        const answered = Promise.race([socket.waitForMessage(id, 25_000).catch(() => undefined), ended.promise])
+        const sending = socket.sendMessage(jid, { text, linkPreview: null }, { messageId: id, ...(quoted && {
           // Baileys quotes its own number for the owner's posts. Keep the id the writer had on the wire instead.
           quoted: { key: { remoteJid: jid, id: quoted.eventId, participant: quoted.participant, fromMe: false }, message: { conversation: quoted.typed } } satisfies WAMessage,
         }) })
+        await Promise.race([sending, ended.promise])
+        if (!committed) return { kind: "not-sent" }
         const answer = await answered
         const { class: kind, from, error } = answer?.attrs ?? {}
         // A phone's receipt for it is as good as the server's word.
@@ -215,6 +223,20 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       shouldIgnoreJid: (jid) => {
         const { chats } = config
         return !chats || (jid !== chats.group?.jid && !personAliases(chats).has(canonicalAccountJid(jid) ?? ""))
+      },
+      // Baileys asks the hook above about a group, not about who wrote in it. What anybody else writes there is taken for
+      // empty instead of being decrypted. Failing would make Baileys ask that person's phone for it again.
+      makeSignalRepository: (...args) => {
+        const repository = DEFAULT_CONNECTION_CONFIG.makeSignalRepository(...args)
+        const { decryptGroupMessage, decryptMessage } = repository
+        const isStranger = (jid: string): boolean => {
+          const account = canonicalAccountJid(jid) ?? ""
+          return !bindOwner(auth.state.creds.me, config.ownerJid)?.has(account) && !(config.chats && personAliases(config.chats).has(account))
+        }
+        return Object.assign(repository, {
+          decryptGroupMessage: async (options) => isStranger(options.authorJid) ? NO_CONTENT : decryptGroupMessage(options),
+          decryptMessage: async (options) => isStranger(options.jid) ? NO_CONTENT : decryptMessage(options),
+        } satisfies Pick<typeof repository, "decryptGroupMessage" | "decryptMessage">)
       },
       fireInitQueries: false,
       emitOwnEvents: false,
@@ -251,6 +273,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
     // Baileys confirms a message, holds it for a moment to hand it over with others, and throws away what it holds when the
     // connection ends. WhatsApp would never send it again.
     socket.registerSocketEndHandler(async () => {
+      ended.resolve(undefined)
       await socket.messageMutex.exclusive(async () => {})
       socket.ev.flush()
     })
@@ -283,7 +306,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       send(message, signal) {
         return inTurn(async () => {
           if (ending || signal.aborted) return { kind: "not-sent" }
-          const found = await target(message.chat).catch((): NotSendable => ({ kind: "not-sent" }))
+          const found = await target(message.chat).catch((): NotSendable => ({ kind: ending || signal.aborted ? "not-sent" : "unconfirmed" }))
           return "kind" in found ? found : submit(found, message, signal)
         })
       },

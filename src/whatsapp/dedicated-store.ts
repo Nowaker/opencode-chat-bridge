@@ -9,12 +9,20 @@ const HOUR_MS = 60 * MINUTE_MS
 export const DAY_MS = 24 * HOUR_MS
 /** How long the next plain message may be the answer to a question. */
 const QUESTION_MS = 12 * HOUR_MS
+/** What comes sooner was being typed already, for the other person: nobody has read the question by then. */
+const READING_MS = 5_000
 
 /** Baileys is no official client, and these are the two people's own accounts: a lot of messages could get one banned. */
 export const SEND_LIMITS = {
   unasked: { hour: 6, day: 20, apartMs: MINUTE_MS },
   asked: { hour: 30, day: 100, apartMs: 0 },
 } as const
+
+/** The outbox id of the device's own question which of several questions a message answers. The relay's never hold a colon. */
+export const WHICH = "which:"
+
+/** WhatsApp's code for an account it has restricted. */
+export const RESTRICTED_CODE = 463
 
 export type SentKind = "reply" | "notice" | "message"
 /** "sending" also stands for an unknown outcome: a crash can come after WhatsApp took the message and before it said so. */
@@ -33,7 +41,7 @@ export type SentRow = { readonly outboxId: string; readonly messageId: string; r
 
 /** What a plain message may be answering. */
 export type Asked = { readonly kind: "nothing" } | { readonly kind: "one"; readonly messageId: string } | { readonly kind: "several" }
-type QuestionRow = { readonly messageId: string; readonly passed: number }
+type QuestionRow = { readonly messageId: string; readonly passed: number; readonly at: number }
 
 /** A message for the AI. Without a `request` it is one that could answer several questions: the person is asked which. */
 export type InboxItem = {
@@ -126,13 +134,18 @@ export class DeviceStore {
     this.database.run("INSERT INTO sent (outbox_id, message_id, chat, kind, asks, at) VALUES (?, ?, ?, ?, ?, ?)", [outboxId, messageId, chat, kind, asks ? 1 : 0, at])
   }
 
-  finish(outboxId: string, state: Exclude<SentState, "sending">): void {
-    this.database.run("UPDATE sent SET state = ? WHERE outbox_id = ?", [state, outboxId])
+  /**
+   * What became of a message. WhatsApp says so right away, or a phone does later, or somebody answers it. The first word
+   * counts. A restriction lasts from the moment it is heard of.
+   */
+  learn(messageId: string, state: Exclude<SentState, "sending">, now: number): void {
+    this.database.run("UPDATE sent SET state = ?1, at = CASE ?1 WHEN 'restricted' THEN max(at, ?3) ELSE at END WHERE message_id = ?2 AND state = 'sending'", [state, messageId, now])
   }
 
-  /** Somebody answered it, so it arrived. */
-  arrived(outboxId: string): void {
-    this.database.run("UPDATE sent SET state = 'confirmed' WHERE outbox_id = ? AND state = 'sending'", [outboxId])
+  /** The oldest message that arrived without the relay knowing it. */
+  untold(): SentRow | null {
+    return this.database.query<SentRow, [string]>(
+      `SELECT ${SENT_COLUMNS} FROM sent WHERE state = 'confirmed' AND told = 0 AND outbox_id NOT LIKE ? ORDER BY at, rowid LIMIT 1`).get(`${WHICH}%`)
   }
 
   toldRelay(outboxId: string): void {
@@ -151,13 +164,13 @@ export class DeviceStore {
   passQuestions(chat: string, at: number): { readonly asked: Asked; readonly passed: readonly string[] } {
     // WhatsApp dates a message to the second.
     const second = Math.floor(at / 1_000) * 1_000
-    const open = this.database.query<QuestionRow, [string, number, number]>(`SELECT message_id AS messageId, passed FROM sent
+    const open = this.database.query<QuestionRow, [string, number, number]>(`SELECT message_id AS messageId, passed, at FROM sent
       WHERE chat = ? AND asks = 1 AND answered = 0 AND state IN ('sending', 'confirmed') AND at < ? AND at > ? ORDER BY at, rowid`)
       .all(chat, second + 1_000, at - QUESTION_MS)
     const passed = open.filter((question) => question.passed === 0).map(({ messageId }) => messageId)
     for (const messageId of passed) this.database.run("UPDATE sent SET passed = 1 WHERE message_id = ?", [messageId])
     const last = open.at(-1)
-    if (!last || last.passed === 1) return { asked: { kind: "nothing" }, passed }
+    if (!last || last.passed === 1 || at - last.at < READING_MS) return { asked: { kind: "nothing" }, passed }
     return { asked: open.length === 1 ? { kind: "one", messageId: last.messageId } : { kind: "several" }, passed }
   }
 

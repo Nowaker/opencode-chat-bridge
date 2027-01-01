@@ -22,6 +22,9 @@ type ConnectionOptions = {
   readonly openProvider: ProviderFactory
   /** Every message Baileys hands over, from the first moment of a connection to its last. */
   readonly ingest: (upsert: Upsert, owner: Aliases) => void
+  /** What WhatsApp says later about messages of this device's. */
+  readonly receipts: (updates: Updates["message-receipt.update"]) => void
+  readonly refusals: (updates: Updates["messages.update"]) => void
   /** Sends, until the signal says that the connection is over. */
   readonly runLive: (live: { readonly provider: Provider; readonly signal: AbortSignal }) => Promise<void>
 }
@@ -67,7 +70,8 @@ async function runConnection(options: ConnectionOptions, version: WAVersion | un
     if (qr !== undefined) return finish("credentials")
     if (connection === "open") open = true
     if (receivedPendingNotifications === true) drained = true
-    // Nothing goes out before what was written meanwhile is in: it may be the answer to an earlier question.
+    // Baileys may still be decrypting the last of what was written meanwhile. That is no harm: what answers which question
+    // goes by when both were written, not by when they got here.
     if (!open || !drained || live) return
     if (!bindOwner(provider.user, options.ownerJid)) return finish("identity")
     readyAt = options.now()
@@ -78,18 +82,27 @@ async function runConnection(options: ConnectionOptions, version: WAVersion | un
 
   // Baileys has confirmed a message to WhatsApp before it hands it over, and hands over those that waited before it says
   // that they are all in. So each one counts, also while the connection is opening or closing.
-  function upsert(event: Upsert): void {
-    const owner = bindOwner(provider.user, options.ownerJid)
-    if (!owner) return finish("identity")
-    try {
-      options.ingest(event, owner)
-    } catch {
-      finish("operational")
+  function recorded<T>(record: (event: T) => void): (event: T) => void {
+    return (event) => {
+      try {
+        record(event)
+      } catch {
+        finish("operational")
+      }
     }
   }
+  const upsert = recorded((event: Upsert) => {
+    const owner = bindOwner(provider.user, options.ownerJid)
+    if (!owner) return finish("identity")
+    options.ingest(event, owner)
+  })
+  const receipts = recorded(options.receipts)
+  const refusals = recorded(options.refusals)
 
   provider.ev.on("connection.update", connection)
   provider.ev.on("messages.upsert", upsert)
+  provider.ev.on("message-receipt.update", receipts)
+  provider.ev.on("messages.update", refusals)
   options.signal.addEventListener("abort", stop, { once: true })
   if (options.signal.aborted) stop()
   const outcome = await closed.promise
@@ -100,6 +113,8 @@ async function runConnection(options: ConnectionOptions, version: WAVersion | un
     await provider.close()
   } finally {
     provider.ev.off("messages.upsert", upsert)
+    provider.ev.off("message-receipt.update", receipts)
+    provider.ev.off("messages.update", refusals)
     await live
   }
   return { outcome, readyAt }

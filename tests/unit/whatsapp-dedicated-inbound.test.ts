@@ -2,13 +2,13 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { proto } from "baileys"
+import { proto, WAMessageStatus } from "baileys"
 import type { WAMessage } from "baileys"
 import { RelayError } from "../../src/relay/client"
 import type { InboundRequest, InboundResponse } from "../../src/relay/types"
 import type { DeviceGroup } from "../../src/whatsapp/dedicated-config"
-import { DedicatedInbound, WHICH } from "../../src/whatsapp/dedicated-inbound"
-import { DAY_MS, DeviceStore } from "../../src/whatsapp/dedicated-store"
+import { DedicatedInbound } from "../../src/whatsapp/dedicated-inbound"
+import { DAY_MS, DeviceStore, WHICH } from "../../src/whatsapp/dedicated-store"
 import { anna, ben, cleo, deviceConfig, groupJid } from "../support/whatsapp-device"
 
 const start = 1_800_000_000_000
@@ -70,7 +70,7 @@ function device(group?: DeviceGroup) {
       const done = Promise.withResolvers<void>()
       idle = done.resolve
       const forwarding = inbound.forward(stop.signal)
-      while (store.forRelay().length > 0) await new Promise((resolve) => setImmediate(resolve))
+      while (store.forRelay().length > 0 || store.untold()) await new Promise((resolve) => setImmediate(resolve))
       stop.abort()
       await forwarding
       return requests
@@ -96,7 +96,7 @@ const unreadable = (id: string, how: How = {}): WAMessage => ({ ...message(undef
 function sent(messageId: string, { asks = true, at = now - MINUTE, chat = ben.jid, outboxId = `obx_${messageId}`, state = "confirmed" }: { asks?: boolean; at?: number; chat?: string; outboxId?: string; state?: "confirmed" | "sending" } = {}): string {
   store.begin({ outboxId, messageId, chat, kind: "message", asks, at })
   if (state === "confirmed") {
-    store.finish(outboxId, state)
+    store.learn(messageId, state, now)
     store.toldRelay(outboxId)
   }
   return messageId
@@ -138,6 +138,16 @@ describe("what is for the AI", () => {
     const f = device()
     f.take(message(content, { id: "COMMAND" }))
     expect(f.kept()).toEqual([{ ...base, eventId: "COMMAND", text }])
+  })
+
+  test.each(["字", "\n\"", "🔑"])("a long message of %j fits into a request to the relay, and says that it was cut", (letter) => {
+    const f = device()
+    f.take(message(said(`!oc x${letter.repeat(30_000)}y`)))
+    const [request] = f.kept()
+    expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThan(65_536)
+    expect(request?.text.length).toBeGreaterThan(10_000)
+    expect(request?.text).toMatch(/\n\(cut here; the whole message has \d+ characters\)$/)
+    expect(request?.text.isWellFormed()).toBe(true)
   })
 
   test("a Reply to what the other device wrote, which only its mark tells, and !oc in a Reply adds nothing", () => {
@@ -381,6 +391,24 @@ describe("handing over to the relay", () => {
     f.take(message({ reactionMessage: { key: { id: "Q1", fromMe: true }, text: "👍" } }, { id: "R2" }))
     await f.forward()
     expect(f.calls.slice(3)).toEqual(["inbound R2"])
+  })
+
+  test("so does a phone's receipt that comes late, and a late refusal by WhatsApp counts as one", async () => {
+    const f = device()
+    for (const id of ["LATE", "REFUSED", "RESTRICTED"]) sent(id, { state: "sending" })
+    sent("W1", { state: "sending", outboxId: `${WHICH}X` })
+    const key = (id: string) => ({ remoteJid: ben.lid, fromMe: true, id })
+    f.inbound.receipts([{ key: key("LATE"), receipt: {} }, { key: key("W1"), receipt: {} }, { key: key("NOT-OURS"), receipt: {} }])
+    f.inbound.refusals([
+      { key: key("REFUSED"), update: { status: WAMessageStatus.ERROR, messageStubParameters: ["479"] } },
+      { key: key("RESTRICTED"), update: { status: WAMessageStatus.ERROR, messageStubParameters: ["463"] } },
+      { key: key("LATE"), update: { status: WAMessageStatus.READ } },
+    ])
+    f.acks.push(new RelayError("nobody there"))
+    await f.forward()
+    expect(f.calls).toEqual(["ack obx_LATE LATE", "ack obx_LATE LATE"])
+    expect(["obx_LATE", "obx_REFUSED", "obx_RESTRICTED"].map((id) => store.sent(id)?.state)).toEqual(["confirmed", "refused", "restricted"])
+    expect(store.held("message", now)?.reason).toBe("restricted")
   })
 
   test("a plain message proves nothing about a question that may not have arrived", async () => {

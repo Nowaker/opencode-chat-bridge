@@ -422,12 +422,12 @@ something to create. The path is configuration, never a literal in source.
 
 `scripts/whatsapp-dedicated.ts` runs a linked device on Baileys, with no local agent. Two people each have one on their account, and each device serves the OTHER person: what the AI writes to Ben leaves from Anna's account, so that Ben's phone rings, and what Ben answers is an ordinary incoming message there. How to link, set up and run them is in [WHATSAPP_SETUP.md](WHATSAPP_SETUP.md), "Two people, one linked device each". This is the fork's own code, not proposed upstream.
 
-**What a device reads.** Only the private chat with its person and, if one is set up, a pinned group. Baileys is told to refuse every other chat before it decrypts anything, the owner's notes to themselves included. In those two chats these messages of the person's go to the relay, and nothing else:
+**What a device reads.** Only the private chat with its person and, if one is set up, a pinned group. Baileys is told to refuse every other chat before it decrypts anything, the owner's notes to themselves included. What anybody else writes in the group is not decrypted either. In those two chats these messages of the person's go to the relay, and nothing else:
 
 - a message that starts with `!oc`, as a prompt;
 - a Reply to an AI message, at any time. An AI message is one this device sent, or one whose quoted text starts with `[AI] `, which is how it knows the other device's;
 - a reaction to a message this device sent;
-- the next message after a question, if exactly one question of the last 12 hours is open and nobody has written in that chat since, neither the person nor the owner on their own phone. When it could answer several questions, the device asks which one.
+- the next message after a question, if exactly one question of the last 12 hours is open and nobody has written in that chat since, neither the person nor the owner on their own phone. What comes within five seconds of the question was already being typed and doesn't count as an answer. When it could answer several questions, the device asks which one.
 
 A message that starts with `[AI] ` comes from the other device. It is never taken for a person's. Of a voice message, a picture or a file, only the kind, the length and the caption are passed on. A forwarded `!oc` is somebody else's text and is dropped. Everything that is dropped leaves no trace: no file, no log line, no count.
 
@@ -435,7 +435,7 @@ A group can also belong to one person who is alone in it. Then their own device 
 
 **What a device sends.** Only what the relay offers on that device's own socket, only to the person's number or to the pinned group. Before each message it asks WhatsApp who is there: the number must still belong to the same account, because a number can be given to a stranger, and the group must hold exactly the expected people. One message per item, marked `[AI] `, without a link preview.
 
-- **Never twice.** The item's row, with the id the message will have, is on disk before anything can leave. An item that comes again is settled from that row. After a crash in between, it stays "may have arrived"; a Reply to it proves that it did, and the relay hears that before it gets the answer. Only a message that surely did not leave can go out again.
+- **Never twice.** The item's row, with the id the message will have, is on disk before anything can leave. An item that comes again is settled from that row. After a crash or a dropped line in between, it stays "may have arrived" until a phone's receipt or an answer proves that it did; the relay hears that before it gets the answer. Only a message that surely did not leave can go out again.
 - **Limits.** Baileys is unofficial and these are the two people's own accounts. At most 6 messages an hour and 20 a day that nobody asked for, a minute apart; at most 30 answers and notices an hour and 100 a day. They are constants, counted from the table on disk. When WhatsApp restricts the account (code 463), no message goes out unasked for 24 hours, and if an answer is refused with that code too, nothing does.
 - **The log of sent messages.** One JSON line per message with account, chat, message id, time, kind and session, written and flushed right before the message leaves. Without it nothing is sent. A program that imports the accounts' chats tells by the id which messages the AI wrote. The file holds no text, and nothing may shorten or move it.
 
@@ -449,6 +449,8 @@ A group can also belong to one person who is alone in it. Then their own device 
 - A phone that can't decrypt a message of ours asks for it again. Only the last 100 messages of the running process can be repeated.
 - A message of the person's that stays undecryptable after five tries is lost without a word.
 - Two messages that WhatsApp addresses in different ways, one by number and one by LID, can change places when they arrive in the same moment.
+- When the owner changes their profile name, Baileys announces the new name in a way that counts as being online. The device reports itself as unavailable again right behind it.
+- A message longer than about 30,000 letters, or 20,000 in scripts that take more bytes, is cut, and says so.
 - Edits and deletions are not followed.
 
 `tests/integration/whatsapp-dedicated.test.ts` runs the real scripts for both people as processes against `tests/support/fake-whatsapp.ts`, a local stand-in for WhatsApp and the phones that encrypts for real. Run it after every Baileys update.

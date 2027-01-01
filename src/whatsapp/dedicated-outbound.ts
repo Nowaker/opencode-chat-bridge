@@ -3,10 +3,9 @@ import { RelayError } from "../relay/client"
 import type { RelayClient } from "../relay/client"
 import type { NackRequest } from "../relay/types"
 import type { DedicatedConfig } from "./dedicated-config"
-import { WHICH } from "./dedicated-inbound"
 import type { Provider, SendOutcome } from "./dedicated-provider"
 import { AI_MESSAGE_BODY_LIMIT, oneAiMessage, providerMessageId } from "./dedicated-scope"
-import { DAY_MS } from "./dedicated-store"
+import { DAY_MS, RESTRICTED_CODE, WHICH } from "./dedicated-store"
 import type { DeviceStore, Hold, SentKind, SentRow } from "./dedicated-store"
 import { SentLogError } from "./sent-log"
 import type { SentLog } from "./sent-log"
@@ -14,9 +13,8 @@ import type { SentLog } from "./sent-log"
 const WHICH_QUESTION = "Which of my questions do you mean? Please use Reply on it."
 /** A question that did not get out is not tried again at every turn: each try asks WhatsApp something first. */
 const WHICH_PAUSE_MS = 60_000
-const RESTRICTED_CODE = 463
 
-type OutboundStatus = "outbox-error" | "relay-settlement-error" | "send-uncertain" | "send-refused" | "send-limit" | "sent-log-error"
+type OutboundStatus = "outbox-error" | "relay-settlement-error" | "send-uncertain" | "send-refused" | "send-limit" | "not-sent" | "recipient-unconfirmed" | "chat-unavailable" | "sent-log-error"
 type Item = { readonly outboxId: string; readonly chat: string; readonly replyTo: string; readonly text: string; readonly kind: SentKind; readonly session: string; readonly asks: boolean }
 type Settlement =
   | { readonly kind: "sent" | "uncertain"; readonly messageId: string }
@@ -117,19 +115,27 @@ export class DedicatedOutbound {
     }
     switch (outcome.kind) {
       case "confirmed":
-        store.finish(outboxId, "confirmed")
+        store.learn(messageId, "confirmed", now())
         return { kind: "sent", messageId }
-      case "uncertain":
+      case "uncertain": {
+        // A phone's receipt can have come in the meantime.
+        const row = store.sent(outboxId)
+        if (row && row.state !== "sending") return this.known(row)
         status("send-uncertain")
         return { kind: "uncertain", messageId }
+      }
       case "refused":
         status("send-refused")
-        store.finish(outboxId, outcome.code === RESTRICTED_CODE ? "restricted" : "refused")
+        store.learn(messageId, outcome.code === RESTRICTED_CODE ? "restricted" : "refused", now())
         return refused(outcome.code)
       case "unavailable":
-        store.release(outboxId)
+        status("chat-unavailable")
         return { kind: "not-sent", error: outcome.reason, definite: true, refusalReason: "chat-unavailable" }
+      case "unconfirmed":
+        status("recipient-unconfirmed")
+        return { kind: "not-sent", error: "WhatsApp did not say who the chat leads to", definite: false }
       case "not-sent":
+        status("not-sent")
         store.release(outboxId)
         return { kind: "not-sent", error: "not sent", definite: false }
       default: return outcome satisfies never

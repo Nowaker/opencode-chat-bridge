@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { Boom } from "@hapi/boom"
-import { DisconnectReason, initAuthCreds, makeEventBuffer } from "baileys"
+import { addTransactionCapability, DisconnectReason, initAuthCreds, makeEventBuffer, unpadRandomMax16 } from "baileys"
 import type { BinaryNode, GroupMetadata, MiscMessageGenerationOptions, proto, SignalDataSet, WAVersion } from "baileys"
 import pino from "pino"
 import { DedicatedRefusal } from "../../src/whatsapp/dedicated-config"
@@ -124,7 +124,7 @@ test("the person's number is looked up before each message: nothing goes to whoe
   fake.setLid(cleo.lid)
   expect(await fake.send()).toMatchObject({ kind: "unavailable" })
   fake.setLid(undefined)
-  expect(await fake.send()).toEqual({ kind: "not-sent" })
+  expect(await fake.send()).toEqual({ kind: "unconfirmed" })
   expect([fake.writes, fake.commits]).toEqual([[], []])
 })
 
@@ -208,7 +208,7 @@ test("a stop waits for the answer to a message that is out", async () => {
 test("one message at a time, and one that failed does not keep the next from going out", async () => {
   const fake = fakeWire()
   fake.setLid(undefined)
-  expect(await Promise.all([fake.send(), fake.send(groupJid), fake.send(groupJid)])).toEqual([{ kind: "not-sent" }, { kind: "confirmed" }, { kind: "confirmed" }])
+  expect(await Promise.all([fake.send(), fake.send(groupJid), fake.send(groupJid)])).toEqual([{ kind: "unconfirmed" }, { kind: "confirmed" }, { kind: "confirmed" }])
 })
 
 test("a phone that asks again while Baileys is still busy sending gets the message, and nobody else does", async () => {
@@ -237,6 +237,24 @@ test("announces the version it was given, and lets only the person's chat and th
   expect(["12000000003@g.us", cleo.jid, cleo.lid, anna.jid, anna.lid, "status@broadcast"].map((jid) => options?.shouldIgnoreJid?.(jid))).toEqual([true, true, true, true, true, true])
 })
 
+test("what somebody else writes in the group is not even decrypted", async () => {
+  const options = fakeWire().options()
+  const { creds, keys } = options?.auth ?? {}
+  const logger = options?.logger
+  if (!creds || !keys || !logger || !options.makeSignalRepository) throw new Error("no way to decrypt")
+  const transactional = addTransactionCapability(keys, logger, { maxCommitRetries: 1, delayBetweenTriesMs: 1 })
+  const repository = options.makeSignalRepository({ creds, keys: transactional }, logger)
+  const sealed = Buffer.alloc(80, 1)
+  for (const jid of [cleo.lid, cleo.jid, "15550002222@lid"]) {
+    expect(unpadRandomMax16(await repository.decryptGroupMessage({ group: groupJid, authorJid: jid, msg: sealed }))).toHaveLength(0)
+    expect(unpadRandomMax16(await repository.decryptMessage({ jid, type: "pkmsg", ciphertext: sealed }))).toHaveLength(0)
+  }
+  for (const jid of [ben.lid, ben.jid.replace("@", ":3@"), anna.lid]) {
+    await expect(Promise.resolve(repository.decryptGroupMessage({ group: groupJid, authorJid: jid, msg: sealed }))).rejects.toThrow()
+    await expect(repository.decryptMessage({ jid, type: "pkmsg", ciphertext: sealed })).rejects.toThrow()
+  }
+})
+
 test("keeps no file per message in the login folder", async () => {
   const { options, stored } = fakeWire()
   await options()?.auth?.keys.set({ "message-secret": { "chat_sender_ID": { secret: Buffer.alloc(32) } }, "lid-mapping": { "15550001111": "19991110000" } })
@@ -258,7 +276,7 @@ async function logins(codes: number[], newest: WAVersion[] = []) {
   const announced: (WAVersion | undefined)[] = []
   let now = 0
   const exit = await runDedicatedConnection({
-    ownerJid: anna.jid, signal: never, now: () => now, ingest() {}, newestVersion: async () => newest.shift(),
+    ownerJid: anna.jid, signal: never, now: () => now, ingest() {}, receipts() {}, refusals() {}, newestVersion: async () => newest.shift(),
     status: (status) => statuses.push(status),
     openProvider: (current) => {
       announced.push(current)
@@ -301,7 +319,7 @@ test("sends only after open and drain but takes messages from the start, backs o
   let attempts = 0
   let now = 2000
   const running = runDedicatedConnection({
-    ownerJid: anna.jid, signal: never, now: () => now, ingest: ({ type }) => { ingested.push(type) },
+    ownerJid: anna.jid, signal: never, now: () => now, ingest: ({ type }) => { ingested.push(type) }, receipts() {}, refusals() {},
     newestVersion: async () => { throw new Error("only a refused version needs a newer one") },
     status: (status) => statuses.push(status),
     openProvider: () => {

@@ -95,10 +95,15 @@ function written(message: WAMessage["message"]): Written | undefined {
 }
 
 const MAX_INBOUND_LENGTH = 32_000
+/** As JSON. The relay refuses a request over 64 KiB, and most scripts take two or three bytes a letter. */
+const MAX_INBOUND_BYTES = 60_000
+
 function bounded(text: string): string {
   const clean = text.replaceAll("\0", "").trim()
-  return clean.length <= MAX_INBOUND_LENGTH ? clean
-    : `${clean.slice(0, MAX_INBOUND_LENGTH).replace(/[\uD800-\uDBFF]$/, "")}\n(cut here; the whole message has ${clean.length} characters)`
+  const bytes = (value: string): number => Buffer.byteLength(JSON.stringify(value))
+  let kept = clean.slice(0, MAX_INBOUND_LENGTH)
+  while (bytes(kept) > MAX_INBOUND_BYTES) kept = kept.slice(0, Math.floor(kept.length * Math.min(0.95, MAX_INBOUND_BYTES / bytes(kept))))
+  return kept === clean ? clean : `${kept.replace(/[\uD800-\uDBFF]$/, "")}\n(cut here; the whole message has ${clean.length} characters)`
 }
 
 /** Who wrote where. `participant` is the id the writer had on the wire. */
@@ -139,12 +144,12 @@ function place({ key }: WAMessage, owner: Aliases, { personJid, personLid, group
 }
 
 /** What a message is, if it was written in one of this device's chats by one of the two people. Anything else is nothing. */
-export function observe(message: WAMessage, owner: Aliases, chats: DeviceChats, now: number): Observed | undefined {
+export function observe(message: WAMessage, owner: Aliases, chats: DeviceChats): Observed | undefined {
   const { key, messageTimestamp } = message
   const at = place(message, owner, chats)
   const seconds = typeof messageTimestamp === "number" ? messageTimestamp : messageTimestamp?.toNumber()
   if (!at || !providerMessageId(key.id) || seconds === undefined || !Number.isSafeInteger(seconds) || seconds <= 0) return
-  const event = { ...at, eventId: key.id, postedAt: Math.min(seconds * 1_000, now) }
+  const event = { ...at, eventId: key.id, postedAt: seconds * 1_000 }
   if (message.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) return { ...event, kind: "unreadable" }
   const reaction = normalizeMessageContent(message.message)?.reactionMessage
   if (reaction) {

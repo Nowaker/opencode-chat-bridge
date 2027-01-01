@@ -36,7 +36,7 @@ function device({ group, polling, stop = new AbortController() }: { group?: Devi
   const settled: unknown[] = []
   const statuses: string[] = []
   const offers: unknown[][] = []
-  const fake = { outcome: { kind: "confirmed" } as SendOutcome | "crash", logFails: false, relayFails: false }
+  const fake = { outcome: { kind: "confirmed" } as SendOutcome | "crash", logFails: false, relayFails: false, beforeAnswer: (): void => {} }
   const settle = (...call: unknown[]): void => {
     if (fake.relayFails) throw new RelayError("nobody there")
     settled.push(call)
@@ -46,7 +46,7 @@ function device({ group, polling, stop = new AbortController() }: { group?: Devi
     provider: {
       async send({ commit, ...message }) {
         const { outcome } = fake
-        if (outcome !== "crash" && (outcome.kind === "not-sent" || outcome.kind === "unavailable")) return outcome
+        if (outcome !== "crash" && (outcome.kind === "not-sent" || outcome.kind === "unconfirmed" || outcome.kind === "unavailable")) return outcome
         try {
           commit(`M${sends.length + 1}`)
         } catch {
@@ -54,6 +54,7 @@ function device({ group, polling, stop = new AbortController() }: { group?: Devi
         }
         sends.push(message)
         if (outcome === "crash") throw new Error("the process is gone")
+        fake.beforeAnswer()
         return outcome
       },
     },
@@ -145,6 +146,14 @@ describe("nothing is sent twice", () => {
     expect([f.sends.length, f.settled, f.statuses]).toEqual([1, [["uncertain", "obx_1", "M1"], ["uncertain", "obx_1", "M1"]], ["send-uncertain"]])
   })
 
+  test("and it did arrive when a phone said so before WhatsApp did", async () => {
+    const f = device()
+    f.fake.outcome = { kind: "uncertain" }
+    f.fake.beforeAnswer = () => store.learn("M1", "confirmed", now)
+    await f.deliver(item)
+    expect([f.settled, f.statuses]).toEqual([[["ack", "obx_1", "M1"]], []])
+  })
+
   test("when the relay did not hear that it was: it hears it again after a restart", async () => {
     const before = device()
     before.fake.relayFails = true
@@ -167,13 +176,16 @@ describe("nothing is sent twice", () => {
 })
 
 describe("what surely did not leave can go out later", () => {
-  test("the line was down", async () => {
+  test("the line was down, or WhatsApp did not say who is there", async () => {
     const f = device()
     f.fake.outcome = { kind: "not-sent" }
     await f.deliver(item)
+    f.fake.outcome = { kind: "unconfirmed" }
+    await f.deliver(item)
     f.fake.outcome = { kind: "confirmed" }
     await f.deliver(item)
-    expect(f.settled).toEqual([notSent("not sent", false), ["ack", "obx_1", "M1"]])
+    expect(f.settled).toEqual([notSent("not sent", false), notSent("WhatsApp did not say who the chat leads to", false), ["ack", "obx_1", "M1"]])
+    expect(f.statuses).toEqual(["not-sent", "recipient-unconfirmed"])
   })
 
   test("the log could not be written", async () => {
@@ -190,7 +202,7 @@ describe("what surely did not leave can go out later", () => {
     const f = device()
     f.fake.outcome = { kind: "unavailable", reason: "somebody else" }
     await f.deliver(item)
-    expect([f.settled, store.sent("obx_1")]).toEqual([[notSent("somebody else", true, { refusalReason: "chat-unavailable" })], null])
+    expect([f.settled, f.statuses, store.sent("obx_1")]).toEqual([[notSent("somebody else", true, { refusalReason: "chat-unavailable" })], ["chat-unavailable"], null])
   })
 })
 

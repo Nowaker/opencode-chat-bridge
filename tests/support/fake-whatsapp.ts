@@ -246,7 +246,7 @@ class Account {
   }
 
   deliver(node: BinaryNode): void {
-    this.waiting.set(node.attrs.id ?? "", node)
+    this.waiting.set(`${node.tag} ${node.attrs.id}`, node)
     this.connection?.send(node)
   }
 }
@@ -283,6 +283,7 @@ export async function fakeWhatsApp(people: readonly Person[], groups: readonly G
   let refusal: (login: proto.IClientPayload) => string | undefined = () => undefined
   let catchUpHeld = false
   let onReceipt: ((id: string) => void) | undefined
+  let phonesConfirm = false
   let answerMessage: (node: BinaryNode) => Record<string, string> | "nothing" = () => ({})
 
   function groupNode({ id, subject, members, ephemeral }: Group): BinaryNode {
@@ -408,6 +409,9 @@ export async function fakeWhatsApp(people: readonly Person[], groups: readonly G
       const peer = accountBy(recipient ?? to)
       const chat = group ? group.id : phone === sender.phone ? peer?.phone.number ?? "" : sender.phone.number
       if (!(await phone.receive(sender.device.lid, sender.person, chat, node))) await askAgain(phone, sender, group ? group.id : peer?.phone.jid ?? "", id)
+      else if (phonesConfirm && phone !== sender.phone) {
+        sender.deliver({ tag: "receipt", attrs: { id, t: now(), from: group ? group.id : phone.jid, ...(group ? { participant: phone.jid } : {}) } })
+      }
     }
     // The other account's device gets its own copy.
     const body = getBinaryNodeChildren(node, "enc")
@@ -424,8 +428,8 @@ export async function fakeWhatsApp(people: readonly Person[], groups: readonly G
 
   async function handle(node: BinaryNode, { send, terminate }: Connection, account: Account | undefined): Promise<void> {
     received.add(Object.assign(node, { from: account?.person }))
-    if ((node.tag === "receipt" || (node.tag === "ack" && node.attrs.class === "message")) && account) {
-      account.waiting.delete(node.attrs.id ?? "")
+    if ((node.tag === "receipt" || node.tag === "ack") && account) {
+      account.waiting.delete(`${node.tag === "ack" ? node.attrs.class : "message"} ${node.attrs.id}`)
       onReceipt?.(node.attrs.id ?? "")
     }
     if (node.tag === "message" && account) await carry(node, account)
@@ -579,6 +583,8 @@ export async function fakeWhatsApp(people: readonly Person[], groups: readonly G
     refuseLogins(rule: typeof refusal): void { refusal = rule },
     /** Answer a device's message with these attributes too, or not at all. With an `error` it goes no further. */
     answerMessages(rule: typeof answerMessage): void { answerMessage = rule },
+    /** Whether a phone tells the sending device that it has a message, at once or when that device is back. */
+    confirmDeliveries(on: boolean): void { phonesConfirm = on },
     /** A person's number now belongs to this account. */
     giveNumberTo(person: Person, lid: string): void { accountOf(person).lid = lid },
     /** A device that logs in gets what it missed, but never hears that this was all. */
