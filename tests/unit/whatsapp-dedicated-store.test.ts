@@ -132,13 +132,15 @@ describe("what a plain message answers", () => {
     expect(store.passQuestions(chat, now + 6_000).asked).toEqual({ kind: "one", messageId: question })
   })
 
-  test("nothing while the question is still being sent, and its time is when WhatsApp took it", () => {
+  test("never a question that is still being sent, which stays open for its first answer, counted from when WhatsApp took it", () => {
+    const earlier = send(now - MINUTE, { asks })
     store.begin({ outboxId: "obx_slow", messageId: "SLOW", chat, kind: "message", asks, at: now })
-    expect(store.passQuestions(chat, now + 10_000).asked).toEqual({ kind: "nothing" })
-    store.reopenQuestions(["SLOW"])
+    // Written before anybody could see the new question, so it is about the earlier one.
+    expect(store.passQuestions(chat, now + 10_000)).toEqual({ asked: { kind: "one", messageId: earlier }, passed: [earlier] })
+    store.accepted({ ...item, request: { ...request, replyToEventId: earlier } })
     store.learn("SLOW", "confirmed", now + 12_000)
     store.sendOver()
-    expect(store.passQuestions(chat, now + 11_000).passed).toEqual([])
+    expect(store.passQuestions(chat, now + 11_000)).toEqual({ asked: { kind: "nothing" }, passed: [] })
     expect(store.passQuestions(chat, now + 20_000).asked).toEqual({ kind: "one", messageId: "SLOW" })
   })
 

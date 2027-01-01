@@ -180,13 +180,13 @@ export class DeviceStore {
   passQuestions(chat: string, at: number): { readonly asked: Asked; readonly passed: readonly string[] } {
     // WhatsApp dates a message to the second.
     const second = Math.floor(at / 1_000) * 1_000
-    const open = this.database.query<QuestionRow, [string, number, number]>(`SELECT message_id AS messageId, passed, at FROM sent
-      WHERE chat = ? AND asks = 1 AND answered = 0 AND state IN ('sending', 'confirmed') AND at < ? AND at > ? ORDER BY at, rowid`)
-      .all(chat, second + 1_000, at - QUESTION_MS)
+    const open = this.database.query<QuestionRow, [string, string, number, number]>(`SELECT message_id AS messageId, passed, at FROM sent
+      WHERE chat = ? AND message_id <> ? AND asks = 1 AND answered = 0 AND state IN ('sending', 'confirmed') AND at < ? AND at > ? ORDER BY at, rowid`)
+      .all(chat, this.underWay ?? "", second + 1_000, at - QUESTION_MS)
     const passed = open.filter((question) => question.passed === 0).map(({ messageId }) => messageId)
     for (const messageId of passed) this.database.run("UPDATE sent SET passed = 1 WHERE message_id = ?", [messageId])
     const last = open.at(-1)
-    if (!last || last.passed === 1 || last.messageId === this.underWay || at - last.at < READING_MS) return { asked: { kind: "nothing" }, passed }
+    if (!last || last.passed === 1 || at - last.at < READING_MS) return { asked: { kind: "nothing" }, passed }
     return { asked: open.length === 1 ? { kind: "one", messageId: last.messageId } : { kind: "several" }, passed }
   }
 
