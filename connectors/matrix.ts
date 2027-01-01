@@ -922,16 +922,16 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     })
   }
 
-  /** An allowlisted user's invite is accepted; any other is declined. */
+  /** An allowlisted user's invite is accepted; any other is declined. A sync brings an invite once, so a busy homeserver is asked again. */
   private async handleInvite(roomId: string, event: unknown, botUserId: string): Promise<void> {
     const decision = inviteDecision(event, botUserId, (userId) => this.isUserAllowedQuietly(userId))
     try {
       if (decision.join) {
-        await this.matrix!.joinRoom(roomId)
+        await this.patiently(`[INVITE] joining ${roomId}`, Date.now() + MESSAGE_LIFETIME_MS, () => this.matrix!.joinRoom(roomId))
         this.log(`[INVITE] joined ${roomId}`)
         if (!super.isChannelAllowedQuietly(roomId)) await this.roomSync?.invited(roomId, decision.inviter)
       } else {
-        await this.matrix!.leaveRoom(roomId)
+        await this.patiently(`[INVITE] declining ${roomId}`, Date.now() + MESSAGE_LIFETIME_MS, () => this.matrix!.leaveRoom(roomId))
         this.log(`[INVITE] declined ${roomId}: ${decision.reason}`)
       }
     } catch (err) {

@@ -640,6 +640,20 @@ describe("a room with guests", () => {
     await call("handleInvite", "!theirs:example.org", { type: "m.room.member", sender: GUEST, state_key: BOT, content: { membership: "invite" } }, BOT)
     expect(left).toEqual(["!theirs:example.org"])
   })
+
+  test.each([["the owner", OWNER, "joined"], ["a guest", GUEST, "left"]])("an invite of %s is answered although the homeserver is busy at first", async (_who, sender, answered) => {
+    const { matrix, roomSync, call } = setup()
+    await roomSync.sync()
+    const done: string[] = []
+    let tries = 0
+    const answer = (what: string) => async () => {
+      if (++tries < 3) throw Object.assign(new Error("M_LIMIT_EXCEEDED: Too Many Requests"), { statusCode: 429, body: { errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 1 } })
+      done.push(what)
+    }
+    Object.assign(matrix, { leaveRoom: answer("left"), joinRoom: answer("joined") })
+    await call("handleInvite", "!new:example.org", { type: "m.room.member", sender, state_key: BOT, content: { membership: "invite" } }, BOT)
+    expect(done).toEqual([answered])
+  })
 })
 
 describe("what the relay hears of typing and syncs", () => {
