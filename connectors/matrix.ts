@@ -122,7 +122,6 @@ import { TypingAwareClient, TypingForwarder, type TypingFence } from "./matrix-t
 import { CatchingUpClient, readGap, SettledPlace, type Gap } from "./matrix-place"
 import { inviteDecision } from "./matrix-invites"
 import { matrixHtml } from "./matrix-html"
-import { matrixPlain } from "./matrix-plain"
 import { hierarchyNext, RoomSync, spaceChildren, type MatrixRoomsPort } from "./matrix-rooms"
 import { MatrixRoomUpgrades } from "./matrix-room-upgrades"
 import { MatrixSeals } from "./matrix-sealed"
@@ -213,10 +212,8 @@ function leftOutText(events: readonly any[]): string {
 
 /** A time as the owner reads it, such as "Dec 28, 5:31 AM". */
 function localTime(ms: number): string {
-  const zone = { timeZone: config.responseTimeZone }
-  const date = new Intl.DateTimeFormat("en-US", { ...zone, month: "short", day: "numeric" }).format(ms)
-  const time = new Intl.DateTimeFormat("en-US", { ...zone, hour: "numeric", minute: "2-digit" }).format(ms)
-  return `${date}, ${time}`.replaceAll("\u202f", " ")
+  return new Intl.DateTimeFormat("en-US", { timeZone: config.responseTimeZone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+    .format(ms).replaceAll("\u202f", " ")
 }
 
 export class MatrixConnector extends BaseConnector<RoomSession> {
@@ -423,7 +420,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
         const html = matrixHtml(text)
         await this.matrix!.sendMessage(roomId, {
           msgtype: "m.text",
-          body: matrixPlain(text),
+          body: text,
           format: "org.matrix.custom.html",
           formatted_body: html,
         })
@@ -454,7 +451,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           const html = matrixHtml(text)
           content = {
             msgtype: "m.text",
-            body: matrixPlain(text),
+            body: text,
             format: "org.matrix.custom.html",
             formatted_body: html,
             "m.relates_to": relation,
@@ -1391,12 +1388,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       if (!item.redacts) throw new NothingToSend("it names no reaction to take back")
       return this.redact(item.roomId, item.redacts, item.txnId)
     }
-    const text = this.safeOutboundText(item.text)
-    const content: Record<string, unknown> = { msgtype: item.kind === "notice" ? "m.notice" : "m.text", body: matrixPlain(text) }
+    const body = this.safeOutboundText(item.text)
+    const content: Record<string, unknown> = { msgtype: item.kind === "notice" ? "m.notice" : "m.text", body }
     if (FORMAT_HTML) {
       content.format = "org.matrix.custom.html"
       // A relay post keeps its line breaks: a question's header, text and options are separate lines.
-      content.formatted_body = matrixHtml(text, { breaks: true })
+      content.formatted_body = matrixHtml(body, { breaks: true })
     }
     if (item.kind === "edit") {
       if (!item.replyToEventId) throw new NothingToSend("it names no post to change")
