@@ -334,7 +334,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       this.syncs.gapFound = (roomId, gap) => this.gapFound(roomId, gap)
       this.syncs.unprocessed = (roomId, events) => {
         void this.track(roomId, { event_id: "a sync's messages", origin_server_ts: this.syncAskedMs ?? 0 }, () => this.handleMissed(roomId, events))
-        for (const event of events) this.noteRedaction(event)
+        for (const event of events) this.noteRedaction(roomId, event)
       }
     }
     const matrix = this.syncs ?? new TypingAwareClient(HOMESERVER, accessToken, new SimpleFsStorageProvider(STATE_STORAGE_PATH), cryptoStorage)
@@ -377,7 +377,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     // Reactions answer the relay's question posts; only relay mode has any.
     this.matrix.on("room.event", (roomId: string, received: any) => {
       if (received?.type === "m.room.member") void this.roomSync?.memberEvent(roomId, received)
-      this.noteRedaction(received)
+      this.noteRedaction(roomId, received)
       if (!this.relay || received?.type !== "m.reaction") return
       const event = this.encryptedRelations.restore(received)
       void this.track(roomId, event, () => this.handleReaction(roomId, event))
@@ -630,7 +630,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const audio = this.relay ? matrixAudio(event) : null
     if (audio) return await this.handleVoiceMessage(roomId, event, audio)
     await this.relayRoomsRead(roomId, sentAt(event))
-    if (this.roomSync?.isLine(roomId)) return await this.handleLineMessage(roomId, event)
+    if (this.everyMessageCounts(roomId)) return await this.handleLineMessage(roomId, event)
     if (message.messageType !== "m.text") return
 
     if (!this.isChannelAllowed(roomId)) return
@@ -771,12 +771,26 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   /**
-   * A line is a room for the owner and one session (`lines.ts` of the relay).
-   * Every message of the owner's goes to that session as written, with no
-   * trigger, and one that cannot go says so.
+   * A line is a room for the owner and one session (`lines.ts` of the relay),
+   * and a shared room one for the owner, guests and a session
+   * (`shared-rooms.ts` there). Every message of theirs goes to that session as
+   * written, with no trigger, and one that cannot go says so.
    */
+  private everyMessageCounts(roomId: string): boolean {
+    return this.roomSync?.isLine(roomId) === true || this.roomSync?.isShared(roomId) === true
+  }
+
+  /** Whether the sender is heard in this room: an allowlisted user, or a guest of this very room. Another one is logged. */
+  private isHeard(roomId: string, sender: string): boolean {
+    return this.roomSync?.isGuest(roomId, sender) === true || this.isUserAllowed(sender)
+  }
+
+  private isHeardQuietly(roomId: string, sender: string): boolean {
+    return this.roomSync?.isGuest(roomId, sender) === true || this.isUserAllowedQuietly(sender)
+  }
+
   private async handleLineMessage(roomId: string, event: any): Promise<void> {
-    if (event.sender === await this.matrix!.getUserId() || !this.isUserAllowed(event.sender)) return
+    if (event.sender === await this.matrix!.getUserId() || !this.isHeard(roomId, event.sender)) return
     if (typeof event.event_id !== "string" || this.isDuplicateEvent(event.event_id)) return
     const text = messageText(event) ?? ""
     const context = this.contextOf(roomId, event)
@@ -808,8 +822,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private async handleMissed(roomId: string, events: readonly any[]): Promise<void> {
     const againMs = Date.now() + this.decryptAgainMs
     for (const event of events) {
-      if (!this.isUserAllowedQuietly(event?.sender)) continue
+      if (!this.isUserAllowedQuietly(event?.sender) && !this.roomSync?.mayBeGuest(roomId, event?.sender)) continue
+      if (!["m.room.encrypted", "m.room.message", "m.reaction"].includes(event.type)) continue
       await this.attempt(roomId, event, async () => {
+        // Who the guests are is not known until then.
+        if (!this.isUserAllowedQuietly(event.sender)) await this.relayRoomsRead(roomId, sentAt(event))
+        if (!this.isHeardQuietly(roomId, event.sender)) return
         if (event.type !== "m.room.encrypted") return await this.handleOpened(roomId, event)
         this.encryptedRelations.remember(event)
         const opened = await this.decrypt(roomId, event).catch((err) => this.log(`[CRYPTO] Failed to decrypt in ${roomId}: ${errorSummary(err)}`))
@@ -839,12 +857,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     })
   }
 
-  /** In a line, a message that cannot be decrypted is tried once more, and then the owner is told. */
+  /** In a line or a shared room, a message that cannot be decrypted is tried once more, and then its author is told. */
   private async handleUndecryptable(roomId: string, event: any, againMs: number): Promise<void> {
     // A deleted message has no ciphertext left.
     if (typeof event?.content?.ciphertext !== "string") return
     await this.relayRoomsRead(roomId, sentAt(event))
-    if (!this.roomSync?.isLine(roomId) || event.sender === await this.matrix!.getUserId() || !this.isUserAllowed(event.sender)) return
+    if (!this.everyMessageCounts(roomId) || event.sender === await this.matrix!.getUserId() || !this.isHeard(roomId, event.sender)) return
     if (this.tooLate(roomId, event)) return
     await pause(Math.max(0, againMs - Date.now()), this.ending.signal)
     if (this.stopping) throw new LeftForNextStart()
@@ -860,8 +878,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   /**
-   * Tells the owner that something they wrote went nowhere: a notice in its
-   * thread. In a line it is an ordinary message, so that it rings, and a Reply
+   * Tells whoever wrote something that it went nowhere: a notice in its
+   * thread. In a line or a shared room it is an ordinary message, so that it rings, and a Reply
    * instead of a new thread, so that it shows in the room itself. A connector
    * that is stopping gives nothing up: the next start tries again.
    */
@@ -874,7 +892,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   private relationTo(context: MatrixEventContext, event: unknown): object | undefined {
     if (context.threadRootEventId) return buildThreadRelation(context.threadRootEventId, context.eventId)
     const about = extractReaction(event)?.targetEventId || extractReplacedEventId(event)
-    if (about || this.roomSync?.isLine(context.roomId)) return { "m.in_reply_to": { event_id: about || context.eventId } }
+    if (about || this.everyMessageCounts(context.roomId)) return { "m.in_reply_to": { event_id: about || context.eventId } }
     return this.threadIsolation ? buildThreadRelation(context.eventId, context.eventId) : undefined
   }
 
@@ -883,7 +901,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
    * line. `few`: it is about many messages and may not hold up the next ones, so it gets six tries in all.
    */
   private async tell(roomId: string, id: string, text: string, { relation, few }: { relation?: object; few?: boolean } = {}): Promise<void> {
-    const msgtype = this.roomSync?.isLine(roomId) ? "m.text" : "m.notice"
+    const msgtype = this.everyMessageCounts(roomId) ? "m.text" : "m.notice"
     try {
       await this.patiently(`Telling ${roomId}`, Date.now() + MESSAGE_LIFETIME_MS, () => this.sendLine(roomId, id, msgtype, text, relation), { few })
     } catch (err) {
@@ -977,11 +995,14 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       join: async (roomId, via) => {
         await matrix.joinRoom(roomId, via)
       },
+      invite: async (roomId, userId) => {
+        await matrix.inviteUser(userId, roomId)
+      },
     }
     return new RoomSync({
       matrix: port,
       relay: {
-        rooms: () => relay.rooms("matrix"),
+        rooms: () => relay.rooms("matrix", botUserId),
         created: (requestId, roomId) => relay.roomCreated({ route: "matrix", requestId, roomId }),
         member: (roomId, user, membership) => relay.roomMember({ route: "matrix", roomId, user, membership }),
         claim: (roomId, inviter, name, encrypted, source) => relay.roomClaim({ route: "matrix", roomId, inviter, name, encrypted, source }),
@@ -1056,8 +1077,9 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
   }
 
   /** Remembers a deletion for what waits; it does not wait its own turn, which would come too late. */
-  private noteRedaction(event: any): void {
-    if (event?.type !== "m.room.redaction" || this.underway.size === 0 || !this.isUserAllowedQuietly(event.sender)) return
+  private noteRedaction(roomId: string, event: any): void {
+    if (event?.type !== "m.room.redaction" || this.underway.size === 0) return
+    if (!this.isUserAllowedQuietly(event.sender) && !this.roomSync?.mayBeGuest(roomId, event.sender)) return
     // Where it stands depends on the room's version.
     const eventId = event.redacts ?? event.content?.redacts
     if (typeof eventId === "string") this.takenBack.add(`${event.sender} ${eventId}`)
@@ -1099,7 +1121,7 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
       if (err instanceof TakenBack) return this.log(`${event.event_id} was deleted before the relay had it`)
       if (err instanceof TooLate) this.log(`${event.event_id} got too old`)
       else this.logError(`Failed to handle ${event.event_id}:`, err)
-      if (!this.relay || !this.isChannelAllowedQuietly(roomId) || !this.isUserAllowedQuietly(event.sender)) return
+      if (!this.relay || !this.isChannelAllowedQuietly(roomId) || !this.isHeardQuietly(roomId, event.sender)) return
       if (err instanceof TooLate && this.tooLate(roomId, event)) return
       await this.notDelivered(this.contextOf(roomId, event), event, failureKind(err) === "refused" ? refusedText(errorSummary(err)) : UNKNOWN)
     }
@@ -1160,7 +1182,8 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     const reaction = extractReaction(event)
     if (!reaction) return
     await this.relayRoomsRead(roomId, sentAt(event))
-    if (!this.isChannelAllowed(roomId)) return
+    // Nobody asks anything in a shared room, so a reaction there answers nothing.
+    if (!this.isChannelAllowed(roomId) || this.roomSync?.isShared(roomId)) return
     const myUserId = await this.matrix!.getUserId()
     if (event.sender === myUserId || !this.isUserAllowed(event.sender)) return
     if (typeof event.event_id !== "string" || this.isDuplicateEvent(event.event_id)) return
@@ -1169,12 +1192,12 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
     await this.forwardToRelay(context, event, reaction.key, true, { reaction: true, replyToEventId: reaction.targetEventId })
   }
 
-  /** The owner's voice note: downloaded, decrypted in an encrypted room, and handed to the relay to transcribe. */
+  /** A voice note of the owner's, or a guest's in their room: downloaded, decrypted in an encrypted room, and handed to the relay to transcribe. */
   private async handleVoiceMessage(roomId: string, event: any, audio: MatrixAudio): Promise<void> {
     await this.relayRoomsRead(roomId, sentAt(event))
     if (!this.isChannelAllowed(roomId) || IGNORE_ROOMS.has(roomId)) return
     const myUserId = await this.matrix!.getUserId()
-    if (event.sender === myUserId || !this.isUserAllowed(event.sender)) return
+    if (event.sender === myUserId || !this.isHeard(roomId, event.sender)) return
     if (typeof event.event_id !== "string" || this.isDuplicateEvent(event.event_id)) return
     if (this.tooLate(roomId, event)) return
     const context = normalizeMatrixEventContext({

@@ -10,12 +10,16 @@ const OWNER = "@owner:example.org"
 const MAIN = "!main:example.org"
 const LINE = "!desk:example.org"
 const QUESTIONS = "!questions:example.org"
+const SHARED = "!family:example.org"
+const GUEST = "@guest:example.org"
+const STRANGER = "@stranger:example.org"
 
 const REGISTRY: RoomsResponse = {
   owners: [OWNER], space: null, spaceChildren: [], wanted: [], named: false,
   rooms: [
     { roomId: LINE, kind: "line", key: "desk", label: "Front desk", ownerJoined: true },
     { roomId: QUESTIONS, kind: "questions", key: "", label: "Questions", ownerJoined: true },
+    { roomId: SHARED, kind: "shared", key: "family", label: "Family", ownerJoined: true, guests: [GUEST] },
   ],
 }
 
@@ -66,7 +70,7 @@ function setup() {
   const nothing = async () => {}
   const port: MatrixRoomsPort = {
     joinedRooms: async () => [], createRoom: async () => "", stateEvent: async () => ({ membership: "join" }), sendState: nothing,
-    accountData: async () => ({}), setAccountData: nothing, leave: nothing, notice: nothing, hierarchy: async () => [], join: nothing,
+    accountData: async () => ({}), setAccountData: nothing, leave: nothing, notice: nothing, hierarchy: async () => [], join: nothing, invite: nothing,
   }
   const roomSync = new RoomSync({
     matrix: port, botUserId: BOT, log: () => {}, now: () => 0,
@@ -95,7 +99,7 @@ describe("what the owner writes in a line", () => {
     const last = text("twice")
     await call("handleRoomMessage", LINE, last)
     await call("handleRoomMessage", LINE, last)
-    await call("handleRoomMessage", LINE, text("let me in", {}, "@stranger:example.org"))
+    await call("handleRoomMessage", LINE, text("let me in", {}, STRANGER))
     await call("handleRoomMessage", LINE, text("the bot's own post", {}, BOT))
     expect(taken.map((request) => request.text)).toEqual([...bodies, "twice"])
     expect(taken[0]).toMatchObject({ route: "matrix", roomId: LINE, sender: OWNER, implicit: false, threadRootId: "" })
@@ -367,7 +371,7 @@ describe("what its author takes back while it waits", () => {
     const message = text("!oc do it")
     const edit = text("* !oc do it now", { "m.new_content": { msgtype: "m.text", body: "!oc do it now" }, "m.relates_to": { rel_type: "m.replace", event_id: message.event_id } })
     for (const event of [redaction(message.event_id), { ...redaction(undefined), content: { redacts: message.event_id } }]) {
-      const { said, taken, arrive } = waiting(({ call }) => call("noteRedaction", event))
+      const { said, taken, arrive } = waiting(({ call }) => call("noteRedaction", MAIN, event))
       await Promise.all([arrive(MAIN, message), arrive(MAIN, edit), arrive(MAIN, text("!oc and this"))])
       expect(taken.map((request) => request.text)).toEqual(["and this"])
       expect(said).toEqual([])
@@ -377,9 +381,9 @@ describe("what its author takes back while it waits", () => {
   test("is handed over when somebody else removed it, or something else was removed", async () => {
     const message = text("!oc do it")
     const { taken, arrive } = waiting(({ call }) => {
-      void call("noteRedaction", redaction(message.event_id, "@admin:example.org"))
-      void call("noteRedaction", redaction("$other"))
-      void call("noteRedaction", redaction(undefined))
+      void call("noteRedaction", MAIN, redaction(message.event_id, "@admin:example.org"))
+      void call("noteRedaction", MAIN, redaction("$other"))
+      void call("noteRedaction", MAIN, redaction(undefined))
     })
     await arrive(MAIN, message)
     expect(taken.map((request) => request.text)).toEqual(["do it"])
@@ -387,7 +391,7 @@ describe("what its author takes back while it waits", () => {
 
   test("may have reached the relay before, which the room hears", async () => {
     const message = text("!oc do it")
-    const { said, taken, arrive } = waiting(({ call }) => call("noteRedaction", redaction(message.event_id)), new RelayError("relay /v1/inbound: timed out", undefined, true))
+    const { said, taken, arrive } = waiting(({ call }) => call("noteRedaction", MAIN, redaction(message.event_id)), new RelayError("relay /v1/inbound: timed out", undefined, true))
     await arrive(MAIN, message)
     expect(taken).toEqual([])
     expect(said.map(({ body }) => body)).toEqual(["⚠ You deleted a message that may have been passed on just before."])
@@ -400,7 +404,7 @@ describe("what its author takes back while it waits", () => {
     relay.busy = new Promise((resolve) => { free = resolve })
     void arrive(MAIN, text("!oc before it"))
     void arrive(MAIN, old)
-    void call("noteRedaction", redaction(old.event_id))
+    void call("noteRedaction", MAIN, redaction(old.event_id))
     free()
     await call("handledSoFar")
     expect(said).toEqual([])
@@ -409,12 +413,12 @@ describe("what its author takes back while it waits", () => {
   test("is remembered only while something waits, and not when the bot takes back a mark of its own", async () => {
     const { connector, call, arrive } = setup()
     const known = () => Reflect.get(connector, "takenBack").size
-    void call("noteRedaction", redaction("$before"))
+    void call("noteRedaction", MAIN, redaction("$before"))
     expect(known()).toBe(0)
     const done = arrive(MAIN, text("!oc do it"))
-    void call("noteRedaction", redaction("$mark", BOT))
+    void call("noteRedaction", MAIN, redaction("$mark", BOT))
     expect(known()).toBe(0)
-    void call("noteRedaction", redaction("$other"))
+    void call("noteRedaction", MAIN, redaction("$other"))
     expect(known()).toBe(1)
     await done
     expect(known()).toBe(0)
@@ -511,7 +515,7 @@ test("events the library did not hand out are opened here, in order, and a stran
   const { said, taken, crypto, roomSync, call } = setup()
   await roomSync.sync()
   const reply = sealed({ content: { ciphertext: "x", "m.relates_to": { "m.in_reply_to": { event_id: "$post" } } } })
-  const [stranger, lost] = [sealed({ sender: "@stranger:example.org" }), sealed()]
+  const [stranger, lost] = [sealed({ sender: STRANGER }), sealed()]
   const tried: string[] = []
   crypto.decryptRoomEvent = async ({ eventId }) => {
     tried.push(eventId)
@@ -542,7 +546,7 @@ describe("a message in a line that cannot be decrypted", () => {
     const { said, taken, roomSync, call } = setup()
     await roomSync.sync()
     await call("handleUndecryptable", LINE, sealed({ content: {} }), 0)
-    await call("handleUndecryptable", LINE, sealed({ sender: "@stranger:example.org" }), 0)
+    await call("handleUndecryptable", LINE, sealed({ sender: STRANGER }), 0)
     await call("handleUndecryptable", QUESTIONS, sealed(), 0)
     expect(said).toEqual([])
     const event = sealed({ origin_server_ts: Date.now() - 2 * 3_600_000 })
@@ -552,6 +556,89 @@ describe("a message in a line that cannot be decrypted", () => {
     expect(said).toMatchObject([{ roomId: LINE, msgtype: "m.text", "m.relates_to": { "m.in_reply_to": { event_id: event.event_id } } }, { roomId: LINE, msgtype: "m.text" }])
     expect(said.map(({ body }) => body)).toEqual([expect.stringContaining("could not decrypt this message"), expect.stringContaining("1 message, written")])
     expect(taken).toEqual([])
+  })
+})
+
+describe("a room with guests", () => {
+  const voice = (sender: string) => text("note", { msgtype: "m.audio", url: "mxc://example.org/a", info: { mimetype: "audio/ogg", size: 5 } }, sender)
+  const thumb = (sender: string) => ({ type: "m.reaction", event_id: `$thumb${++events}`, sender, origin_server_ts: Date.now(), content: { "m.relates_to": { rel_type: "m.annotation", event_id: "$post", key: "👍" } } })
+
+  test("hears the owner and its guests as written, and nobody else", async () => {
+    const { said, taken, roomSync, arrive } = setup()
+    await roomSync.sync()
+    for (const sender of [OWNER, GUEST, STRANGER, BOT]) {
+      await arrive(SHARED, text("stop all codes", {}, sender))
+      await arrive(SHARED, voice(sender))
+      await arrive(SHARED, thumb(sender))
+    }
+    expect(taken.map(({ sender, text }) => [sender, text])).toEqual([OWNER, GUEST].flatMap((sender) => [[sender, "stop all codes"], [sender, "(voice)"]]))
+    expect(taken.filter(({ sender }) => sender === GUEST).some((request) => "typingWatermark" in request)).toBe(false)
+    expect(said).toEqual([])
+  })
+
+  test("anywhere else a guest is a stranger", async () => {
+    const { said, taken, roomSync, call, arrive, crypto } = setup()
+    await roomSync.sync()
+    crypto.decrypted = text("!oc hello", {}, GUEST)
+    for (const roomId of [MAIN, LINE, QUESTIONS]) {
+      for (const event of [text("!oc hello", {}, GUEST), voice(GUEST), thumb(GUEST)]) await arrive(roomId, event)
+      await call("handleMissed", roomId, [text("!oc hello", {}, GUEST), sealed({ sender: GUEST })])
+      await call("handleUndecryptable", roomId, sealed({ sender: GUEST }), 0)
+    }
+    expect({ said, taken }).toEqual({ said: [], taken: [] })
+  })
+
+  test("tells a guest what was not passed on, as the owner in a line", async () => {
+    const { said, taken, relay, roomSync, call, arrive } = setup()
+    await roomSync.sync()
+    const lost = sealed({ sender: GUEST })
+    await call("handleUndecryptable", SHARED, lost, 0)
+    await arrive(SHARED, text("look", { msgtype: "m.image", url: "mxc://example.org/a" }, GUEST))
+    relay.refusal = new RelayError("relay /v1/inbound: HTTP 400", 400)
+    await arrive(SHARED, text("hello", {}, GUEST))
+    expect(taken).toEqual([])
+    expect(said.map(({ roomId, msgtype }) => [roomId, msgtype])).toEqual([[SHARED, "m.text"], [SHARED, "m.text"], [SHARED, "m.text"]])
+    expect(said.map(({ body }) => String(body).slice(0, 24))).toEqual(["⚠ I could not decrypt th", "⚠ Pictures don't reach t", "⚠ This was refused, so n"])
+    expect(said[0]).toMatchObject({ "m.relates_to": { "m.in_reply_to": { event_id: lost.event_id } } })
+  })
+
+  test("a guest's messages from while the bot or the relay was away wait until the guests are known", async () => {
+    const { taken, relay, roomSync, call, arrive } = setup()
+    relay.down = true
+    const missed = call("handleMissed", SHARED, [text("one", {}, GUEST), { type: "m.room.name", sender: STRANGER, content: {} }, text("nobody", {}, STRANGER)])
+    const live = arrive(SHARED, text("two", {}, GUEST))
+    await roomSync.sync()
+    expect(taken).toEqual([])
+    relay.down = false
+    await roomSync.sync()
+    await Promise.all([missed, live])
+    expect(taken.map(({ text }) => text).sort()).toEqual(["one", "two"])
+  })
+
+  test("what a guest takes back while it waits is not handed over, and nobody else can take it back", async () => {
+    for (const [by, known, handed] of [[GUEST, true, []], [GUEST, false, []], [STRANGER, true, ["hello"]]] as const) {
+      const { taken, relay, roomSync, call, arrive } = setup()
+      if (known) await roomSync.sync()
+      let free = () => {}
+      relay.busy = new Promise((resolve) => { free = resolve })
+      const first = arrive(SHARED, text("before it", {}, GUEST))
+      const message = text("hello", {}, GUEST)
+      const second = arrive(SHARED, message)
+      void call("noteRedaction", SHARED, { type: "m.room.redaction", event_id: "$gone", sender: by, redacts: message.event_id, content: {} })
+      if (!known) await roomSync.sync()
+      free()
+      await Promise.all([first, second])
+      expect(taken.map(({ text }) => text)).toEqual(["before it", ...handed])
+    }
+  })
+
+  test("a guest cannot invite the bot", async () => {
+    const { matrix, roomSync, call } = setup()
+    await roomSync.sync()
+    const left: string[] = []
+    Object.assign(matrix, { leaveRoom: async (roomId: string) => { left.push(roomId) }, joinRoom: async () => { throw new Error("joined") } })
+    await call("handleInvite", "!theirs:example.org", { type: "m.room.member", sender: GUEST, state_key: BOT, content: { membership: "invite" } }, BOT)
+    expect(left).toEqual(["!theirs:example.org"])
   })
 })
 

@@ -15,6 +15,7 @@ import type { OwnerMembership, RoomClaimResponse, RoomClaimSource, RoomsResponse
 const BOT = "@bot:example.org"
 const OWNER = "@owner:example.org"
 const MAIN = "!main:example.org"
+const GUEST = "@guest:example.org"
 
 function registry(overrides: Partial<RoomsResponse> = {}): RoomsResponse {
   return { owners: [OWNER], rooms: [], space: null, spaceChildren: [], wanted: [], named: true, ...overrides }
@@ -80,6 +81,11 @@ class FakeMatrix implements MatrixRoomsPort {
     this.joins.push(roomId)
     this.joined.add(roomId)
   }
+  invites: Array<{ roomId: string; userId: string }> = []
+  async invite(roomId: string, userId: string): Promise<void> {
+    this.invites.push({ roomId, userId })
+    this.setState(roomId, "m.room.member", userId, { membership: "invite" })
+  }
   async notice(roomId: string, text: string): Promise<void> {
     this.notices.push({ roomId, text })
   }
@@ -104,7 +110,7 @@ class FakeRelay implements RoomsRelayPort {
     const want = this.response.wanted.find((entry) => entry.requestId === requestId)
     if (!want) throw new Error(`no request ${requestId}`)
     this.response.wanted = this.response.wanted.filter((entry) => entry !== want)
-    this.response.rooms.push({ roomId, kind: want.kind, key: "", label: want.name, ownerJoined: false })
+    this.response.rooms.push({ roomId, kind: want.kind, key: "", label: want.name, ownerJoined: false, ...(want.guests ? { guests: want.guests } : {}) })
     if (want.kind === "space") this.response.space = roomId
   }
   async member(roomId: string, user: string, membership: OwnerMembership): Promise<void> {
@@ -136,7 +142,7 @@ function setup(clock = { at: 0 }) {
 describe("creating rooms", () => {
   test("every connector-made room starts with closed history, guest access and invitations", () => {
     const withSpace = registry({ space: "!space:example.org" })
-    for (const kind of ["space", "project", "questions", "line", "dm"] as const) {
+    for (const kind of ["space", "project", "questions", "line", "dm", "shared"] as const) {
       expect(createOptions({ kind, requestId: kind, name: "room", topic: "" }, withSpace, BOT)).toMatchObject({
         power_level_content_override: { invite: 100 },
         initial_state: expect.arrayContaining([
@@ -199,6 +205,55 @@ describe("creating rooms", () => {
     expect(matrix.sent).toEqual([])
     expect(matrix.account.size).toBe(0)
     expect([sync.isLine("!made1:example.org"), sync.allows("!made1:example.org")]).toEqual([true, true])
+  })
+
+  test("a shared room is made like a line, with its guests invited and no power for them", async () => {
+    const { matrix, relay, sync } = setup()
+    const seals: string[][] = []
+    Object.assign(Reflect.get(sync, "options"), { registryRooms: (rooms: string[]) => seals.push(rooms) })
+    relay.response = registry({ wanted: [{ requestId: "shared:family", kind: "shared", name: "Family", topic: "t", guests: [GUEST] }] })
+    await sync.sync()
+    const roomId = "!made1:example.org"
+    expect(matrix.created).toMatchObject([{
+      preset: "private_chat", visibility: "private", invite: [OWNER, GUEST], creation_content: { [REQUEST_STAMP]: "shared:family" },
+      power_level_content_override: { users: { [BOT]: 100, [OWNER]: 100 }, invite: 100 },
+    }])
+    expect(matrix.created[0]?.["initial_state"]).toContainEqual({ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } })
+    expect(Reflect.get(matrix.created[0]?.["power_level_content_override"] as object, "users")).not.toHaveProperty(GUEST)
+    expect([sync.isShared(roomId), sync.isLine(roomId), sync.allows(roomId)]).toEqual([true, false, true])
+    expect([sync.isGuest(roomId, GUEST), sync.isGuest(MAIN, GUEST), sync.isGuest(roomId, OWNER), sync.isGuest(roomId, undefined)]).toEqual([true, false, false, false])
+    expect(seals.at(-1)).toEqual([])
+  })
+
+  test("a guest who joined the list later is invited once, and one who left is not invited again", async () => {
+    const { matrix, relay, sync, clock } = setup()
+    const roomId = "!family:example.org"
+    relay.response = registry({ rooms: [{ roomId, kind: "shared", key: "family", label: "Family", ownerJoined: true, guests: [GUEST, "@gone:example.org"] }] })
+    matrix.setState(roomId, "m.room.member", OWNER, { membership: "join" })
+    matrix.setState(roomId, "m.room.member", "@gone:example.org", { membership: "leave" })
+    await sync.sync()
+    await sync.memberEvent(roomId, { type: "m.room.member", state_key: GUEST, content: { membership: "join" } })
+    await sync.memberEvent(roomId, { type: "m.room.member", state_key: "@other:example.org", content: { membership: "join" } })
+    matrix.setState(roomId, "m.room.member", GUEST, { membership: "join" })
+    clock.at += 10 * 60_000
+    await sync.sync()
+    expect(matrix.invites).toEqual([{ roomId, userId: GUEST }])
+    expect(relay.members.map(({ user, membership }) => [user, membership])).toEqual([
+      [OWNER, "join"], [GUEST, "invite"], ["@gone:example.org", "leave"], [GUEST, "join"],
+    ])
+  })
+
+  test("an invitation the homeserver refuses is tried again at the next pass", async () => {
+    const { matrix, relay, sync } = setup()
+    const roomId = "!family:example.org"
+    relay.response = registry({ rooms: [{ roomId, kind: "shared", key: "family", label: "Family", ownerJoined: true, guests: [GUEST] }] })
+    const invite = matrix.invite.bind(matrix)
+    matrix.invite = async () => { throw Object.assign(new Error("no"), { statusCode: 502 }) }
+    await sync.sync()
+    expect(relay.members.map(({ user }) => user)).toEqual([OWNER])
+    matrix.invite = invite
+    await sync.sync()
+    expect(matrix.invites).toEqual([{ roomId, userId: GUEST }])
   })
 
   test("wanted rooms are created once, reported, listed in the Space, and the direct chat marked direct", async () => {

@@ -51,6 +51,17 @@ describe("the relay's answers", () => {
     expect(requests[3]?.body).toEqual({ outboxId: "obx_3", error: "send limit reached", definite: false, refusalReason: "send-limit", retryAt: 5 })
     expect([requests[4]?.url.pathname, requests[4]?.body]).toEqual(["/v1/outbox/uncertain", { outboxId: "obx_4", reason: "provider submission unconfirmed", chatEventId: "3EB0AA" }])
   })
+  test("the rooms are asked for with the bot's id, which says that shared rooms can be served", async () => {
+    const asked: URL[] = []
+    const client = new RelayClient("/relay.sock", Object.assign(async (url: string | URL | Request) => {
+      asked.push(new URL(url instanceof Request ? url.url : url))
+      return Response.json({})
+    }, { preconnect: () => {} }))
+    await client.rooms("matrix", "@bot:example.org")
+    await client.rooms("matrix")
+    expect(asked.map((url) => Object.fromEntries(url.searchParams))).toEqual([{ route: "matrix", shared: "1", bot: "@bot:example.org" }, { route: "matrix" }])
+  })
+
   test("one that says it is stopping took nothing: the same as a relay that is not there", async () => {
     const stopping = relay({ state: "rejected", reason: "relay is stopping" })
     for (const asked of [stopping.inbound(message), stopping.voice(note, new Uint8Array([1])), stopping.typing(typing)]) {

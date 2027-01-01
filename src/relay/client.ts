@@ -126,8 +126,10 @@ export class RelayClient {
     await this.call("POST", "/v1/typing", request, 5_000)
   }
 
-  rooms(route: RelayRoute): Promise<RoomsResponse> {
-    return this.call("GET", `/v1/rooms?route=${route}`, undefined, 10_000)
+  /** `bot`: this connector can serve shared rooms, and that is the bot no guest list may name. An older relay ignores it. */
+  rooms(route: RelayRoute, bot?: string): Promise<RoomsResponse> {
+    const shared = bot === undefined ? "" : `&shared=1&bot=${encodeURIComponent(bot)}`
+    return this.call("GET", `/v1/rooms?route=${route}${shared}`, undefined, 10_000)
   }
 
   async roomCreated(request: RoomCreatedRequest): Promise<void> {

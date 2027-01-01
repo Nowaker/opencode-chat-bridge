@@ -8,13 +8,15 @@
  *   a project or questions room inside it (encrypted at creation, `restricted`
  *   to Space members, so it shows in the Space with no invite; the owners get
  *   one all the same when the relay asks for it), the direct chat
- *   (encrypted, `is_direct`, listed in the bot's `m.direct`), and lines
- *   (encrypted, owners invited, outside the Space). Each carries its request
+ *   (encrypted, `is_direct`, listed in the bot's `m.direct`), lines
+ *   (encrypted, owners invited, outside the Space), and shared rooms (as
+ *   lines, with their guests invited as well). Each carries its request
  *   id in its creation content, so after a crash the room already made is
  *   found and reported instead of a second one being created;
  * - lists project rooms and the configured rooms in the Space;
- * - reports each owner's membership in every registry room, and the bot
- *   leaving one;
+ * - reports each owner's membership in every registry room, a guest's in
+ *   their shared room, and the bot leaving one. A guest who was never in
+ *   their room is invited; one who left is not invited again;
  * - binds a room an owner created, by its name, when the relay serves named
  *   rooms: one the owner invited the bot to, or one the owner listed in the
  *   Space (read from the Space's hierarchy, joined as a Space member). The
@@ -64,6 +66,7 @@ export interface MatrixRoomsPort {
   /** The rooms listed in a Space that the bot can see. */
   hierarchy(spaceId: string): Promise<SpaceChild[]>
   join(roomId: string, via: string[]): Promise<void>
+  invite(roomId: string, userId: string): Promise<void>
 }
 
 export interface RoomsRelayPort {
@@ -201,13 +204,14 @@ export function createOptions(want: RoomWanted, registry: RoomsResponse, botUser
       }
     }
     case "line":
+    case "shared":
       return {
         room_version,
         name: want.name,
         topic: want.topic,
         preset: "private_chat",
         visibility: "private",
-        invite: registry.owners,
+        invite: [...registry.owners, ...(want.guests ?? [])],
         creation_content: creation,
         power_level_content_override: powerLevels,
         initial_state: [ENCRYPTION, ...CLOSED_STATE],
@@ -233,7 +237,7 @@ export function boundNotice(response: Extract<RoomClaimResponse, { state: "bound
 }
 
 export class RoomSync {
-  /** Resolves once the relay's rooms have been read for the first time; until then `allows` and `isLine` say no to all of them. */
+  /** Resolves once the relay's rooms have been read for the first time; until then `allows`, `isLine` and `isShared` say no to all of them. */
   readonly loaded: Promise<void>
   private markLoaded: () => void = () => {}
   private registry: RoomsResponse | null = null
@@ -271,6 +275,21 @@ export class RoomSync {
   /** A room for the owner and one session, where every message of the owner's counts. */
   isLine(roomId: string): boolean {
     return this.registry?.rooms.some((room) => room.roomId === roomId && room.kind === "line") === true
+  }
+
+  /** A room for the owner, guests and one session, where every message of theirs counts. */
+  isShared(roomId: string): boolean {
+    return this.registry?.rooms.some((room) => room.roomId === roomId && room.kind === "shared") === true
+  }
+
+  /** Whether the user is a guest of this very room; anywhere else a guest is a stranger. */
+  isGuest(roomId: string, userId: unknown): boolean {
+    return this.registry?.rooms.some((room) => room.roomId === roomId && room.kind === "shared" && room.guests?.some((guest) => guest === userId)) === true
+  }
+
+  /** As `isGuest`, but anybody may be one while the rooms have not been read. */
+  mayBeGuest(roomId: string, userId: unknown): boolean {
+    return this.registry === null ? userId !== this.options.botUserId : this.isGuest(roomId, userId)
   }
 
   /** One pass, never two at once: a call while one runs waits for it. */
@@ -319,7 +338,8 @@ export class RoomSync {
     const before = new Set(this.allowed)
     this.allowed.clear()
     for (const room of registry.rooms) if (room.kind !== "space") this.allowed.add(room.roomId)
-    this.options.registryRooms?.([...this.allowed], registry.space)
+    // Whoever is in a shared room, the relay shows no titles there, so nobody needs to know whether it is sealed.
+    this.options.registryRooms?.([...this.allowed].filter((roomId) => !this.isShared(roomId)), registry.space)
     for (const roomId of this.allowed) if (!before.has(roomId)) this.options.allowedRoom?.(roomId)
     this.markLoaded()
   }
@@ -417,17 +437,24 @@ export class RoomSync {
     }
   }
 
-  /** Every owner's membership in every registry room: new rooms at once, all of them every few minutes. */
+  /** Every owner's membership in every registry room, and each guest's in theirs: new ones at once, all of them every few minutes. */
   private async scanMemberships(registry: RoomsResponse): Promise<void> {
     const rescan = this.options.now() - this.lastRescan >= MEMBERSHIP_RESCAN_MS
     if (rescan) this.lastRescan = this.options.now()
     for (const room of registry.rooms) {
-      for (const owner of registry.owners) {
-        if (!rescan && this.reported.has(`${room.roomId}\u0000${owner}`)) continue
+      const guests = room.kind === "shared" ? room.guests ?? [] : []
+      for (const user of [...registry.owners, ...guests]) {
+        if (!rescan && this.reported.has(`${room.roomId}\u0000${user}`)) continue
         try {
-          const member = await this.options.matrix.stateEvent(room.roomId, "m.room.member", owner)
+          const member = await this.options.matrix.stateEvent(room.roomId, "m.room.member", user)
+          if (member === null && guests.includes(user)) {
+            await this.options.matrix.invite(room.roomId, user)
+            this.options.log(`[ROOMS] invited a guest to ${room.roomId}`)
+            await this.report(room.roomId, user, "invite")
+            continue
+          }
           const membership = member?.["membership"]
-          await this.report(room.roomId, owner, isMembership(membership) ? membership : "leave")
+          await this.report(room.roomId, user, isMembership(membership) ? membership : "leave")
         } catch (error) {
           this.passFailed(`membership in ${room.roomId} not read`, error)
         }
@@ -442,7 +469,7 @@ export class RoomSync {
     this.reported.set(key, membership)
   }
 
-  /** A membership event the connector saw: an owner's, reported; the bot's own leave, the room's end. */
+  /** A membership event the connector saw: an owner's or a guest's, reported; the bot's own leave, the room's end. */
   async memberEvent(roomId: string, event: unknown): Promise<void> {
     if (!isRecord(event) || event["type"] !== "m.room.member" || !this.registered(roomId)) return
     const user = event["state_key"]
@@ -454,7 +481,7 @@ export class RoomSync {
         if (membership === "leave" || membership === "ban") await this.left(roomId)
         return
       }
-      if (this.registry?.owners.includes(user)) await this.report(roomId, user, membership)
+      if (this.registry?.owners.includes(user) || this.isGuest(roomId, user)) await this.report(roomId, user, membership)
     } catch (error) {
       this.failed(`membership in ${roomId} not reported`, error)
     }

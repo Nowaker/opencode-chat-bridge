@@ -192,9 +192,11 @@ export interface UncertainRequest {
  * allowlists hold.
  *
  * A `line` is a room for the owner and one session: whatever the owner writes
- * there prompts it, and it writes there only on purpose.
+ * there prompts it, and it writes there only on purpose. A `shared` room is for
+ * the owner, named guests and one session: whatever any of them writes there
+ * prompts it, and its answers come back.
  */
-export const ROOM_KINDS = ["space", "project", "session", "dm", "questions", "line"] as const
+export const ROOM_KINDS = ["space", "project", "session", "dm", "questions", "line", "shared"] as const
 export type RoomKind = (typeof ROOM_KINDS)[number]
 
 /** The rooms the relay asks the connector to create; `session` rooms are only ever the owner's. */
@@ -212,6 +214,8 @@ export interface RoomEntry {
   label: string
   /** An owner's membership there is `join`. */
   ownerJoined: boolean
+  /** `shared` only: who is heard in this room beside the owners, and in no other. */
+  guests?: string[]
 }
 
 /** A room the relay wants created. Its `requestId` is stamped into the room, so a crash after creating never creates a second. */
@@ -222,6 +226,8 @@ export interface RoomWanted {
   topic: string
   /** Invite the owners into a project or questions room, which they otherwise join from the Space. */
   invite?: true
+  /** `shared` only: invited beside the owners, with no power in the room. */
+  guests?: string[]
 }
 
 export interface RoomsResponse {
