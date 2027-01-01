@@ -167,6 +167,8 @@ export async function checkLogin(rootPath: string, name: string): Promise<string
  */
 export async function configureDevices(rootPath: string, options: {
   readonly group?: string | undefined
+  /** Where messages nobody asked for go. */
+  readonly messagesTo: DedicatedConfig["messagesTo"]
   readonly sentLogs: string
   readonly openWire?: OpenWire
   readonly newest?: typeof newestVersion
@@ -177,9 +179,12 @@ export async function configureDevices(rootPath: string, options: {
   using second = await openLogin(root, secondName, secondNumber)
   const { groups, summary } = options.group === undefined ? { groups: [undefined, undefined], summary: undefined }
     : await chooseGroup(options.group, [first, second], options.openWire, options.newest ?? newestVersion)
+  if (options.messagesTo === "group" && !groups.every((group) => group?.reads === "person")) {
+    throw new SetupRefusal("Messages can only go to a group that holds both people. Name one with --group.")
+  }
   const device = (own: Login, other: Login, group: DeviceGroup | undefined): DedicatedConfig => parseConfig({
     version: 2, account: own.name, ownerJid: own.ownerJid, person: other.name, personJid: other.ownerJid, personLid: other.lid,
-    ...(group && { group }), messagesTo: "private", authDir: own.authDir, stateDir: join(own.directory, "state"),
+    ...(group && { group }), messagesTo: options.messagesTo, authDir: own.authDir, stateDir: join(own.directory, "state"),
     relaySocketPath: join(own.directory, "relay", "relay.sock"), sentLog: join(options.sentLogs, `${own.name}.jsonl`),
   })
   const configs = [[first, device(first, second, groups[0])], [second, device(second, first, groups[1])]] as const

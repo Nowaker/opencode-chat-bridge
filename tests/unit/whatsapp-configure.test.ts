@@ -69,7 +69,7 @@ function linkedDevices(groups: { readonly anna?: GroupMetadata[]; readonly ben?:
   const file = (name: string): string => join(root, name, "device.json")
   return {
     root, file, connections: () => connections, ignores: (jid: string) => ignores?.(jid),
-    configure: (subject?: string) => configureDevices(root, { group: subject, sentLogs: "/srv/sent", openWire, newest: async () => [2, 3000, 1] }),
+    configure: (subject?: string, messagesTo: "private" | "group" = "private") => configureDevices(root, { group: subject, messagesTo, sentLogs: "/srv/sent", openWire, newest: async () => [2, 3000, 1] }),
     /** Nothing written, no connection or lock left behind. */
     untouched(): boolean {
       for (const name of ["anna", "ben"]) lockDedicatedAuth(join(root, name, "whatsapp-linked-auth"))[Symbol.dispose]()
@@ -102,6 +102,15 @@ test("a group both are in goes to both devices, and one that one person is alone
   for (const name of ["anna", "ben"]) expect(loadDedicatedConfig(f.file(name)).group).toEqual({ jid: both.id, reads: "person" })
   expect((await f.configure("Vibeterm AI"))[0]).toBe('Group "Vibeterm AI": anna alone.')
   expect([loadDedicatedConfig(f.file("anna")).group, loadDedicatedConfig(f.file("ben")).group]).toEqual([{ jid: own.id, reads: "account" }, undefined])
+})
+
+test("messages nobody asked for can go to a group, if both people are in it", async () => {
+  using f = linkedDevices({ anna: [both, own], ben: [both] })
+  await expect(f.configure(undefined, "group")).rejects.toThrow("a group that holds both people")
+  await expect(f.configure("Vibeterm AI", "group")).rejects.toThrow("a group that holds both people")
+  expect(f.untouched()).toBe(true)
+  await f.configure("Notes", "group")
+  for (const name of ["anna", "ben"]) expect(loadDedicatedConfig(f.file(name)).messagesTo).toBe("group")
 })
 
 test("a member listed by number and by LID is one person", async () => {

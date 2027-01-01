@@ -427,7 +427,7 @@ something to create. The path is configuration, never a literal in source.
 - a message that starts with `!oc`, as a prompt;
 - a Reply to an AI message, at any time. An AI message is one this device sent, or one whose quoted text starts with `[AI] `, which is how it knows the other device's;
 - a reaction to a message this device sent;
-- the next message after a question, if exactly one question of the last 12 hours is open and nobody has written in that chat since, neither the person nor the owner on their own phone. What comes within five seconds of the question was already being typed and doesn't count as an answer. When it could answer several questions, the device asks which one.
+- the next message after a question, if exactly one question of the last 12 hours is open and nobody has written in that chat since, neither the person nor the owner on their own phone. What comes within five seconds of the question was already being typed and doesn't count as an answer. When it could answer several questions, the device asks the person to press Reply on the one they mean.
 
 A message that starts with `[AI] ` comes from the other device. It is never taken for a person's. Of a voice message, a picture or a file, only the kind, the length and the caption are passed on. A forwarded `!oc` is somebody else's text and is dropped. Everything that is dropped leaves no trace: no file, no log line, no count.
 
@@ -448,7 +448,8 @@ A group can also belong to one person who is alone in it. Then their own device 
 - Baileys confirms a message to WhatsApp before it hands it over. What was handed over is on disk at once, and an ordinary stop or a dropped line loses nothing, but a process that is killed in that moment, about a tenth of a second, loses the message.
 - A phone that can't decrypt a message of ours asks for it again. Only the last 100 messages of the running process can be repeated.
 - A message of the person's that stays undecryptable after five tries is lost without a word.
-- Two messages that WhatsApp addresses in different ways, one by number and one by LID, can change places when they arrive in the same moment.
+- Two messages can change places when WhatsApp addresses one by number and one by LID, or when one waited while the connector was away and the other comes the moment it is back. The newer one can then be taken for the answer to a question.
+- When WhatsApp refuses a message only after the device has stopped waiting for its answer, 25 seconds after sending, the relay doesn't hear of it. Its session keeps reading that the message may have arrived.
 - When the owner changes their profile name, Baileys announces the new name in a way that counts as being online. The device reports itself as unavailable again right behind it.
 - A message longer than about 30,000 letters, or 20,000 in scripts that take more bytes, is cut, and says so.
 - Edits and deletions are not followed.

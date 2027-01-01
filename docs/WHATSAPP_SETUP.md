@@ -272,14 +272,14 @@ Then the same for the other person. `--check` doesn't connect and prints only na
 ### 3. Set both devices up
 
 ```bash
-bun --no-env-file scripts/whatsapp-configure.ts --root ~/whatsapp [--group "Group name"] [--sent-logs DIR]
+bun --no-env-file scripts/whatsapp-configure.ts --root ~/whatsapp [--group "Group name"] [--messages-to private|group] [--sent-logs DIR]
 ```
 
 This writes `device.json` for each person, for the connector and the relay. Each device learns the other person's number from the other login. Stop both connectors before you run it again.
 
 - `--group` adds one group, by its exact name. It must hold exactly the two people, and both devices use it, or one of them alone, and only their device does. This connects to WhatsApp for a moment; a message that arrives just then is not passed on.
 - `--sent-logs` is the folder for the log of sent messages, `/srv/whatsapp-sent` unless you name another. Make it yourself: the connector creates the file but never the folder, and sends nothing while the folder is missing.
-- Messages nobody asked for go to the private chat. To send them to a group both people are in, set `messagesTo` to `"group"` in both files.
+- Messages nobody asked for go to the private chat. `--messages-to group` sends them to the group instead, if both people are in it. Give it again at every run.
 
 Exit status: 0 saved, 1 no connection, 2 refused, 3 a device is logged out.
 
@@ -304,8 +304,11 @@ It prints fixed words and never an id or a text. `online` means that the device 
 | `chat-unavailable` | The number belongs to another account now, or the group doesn't hold exactly the expected people. Nothing is sent there; run the setup again. |
 | `not-sent` | The line dropped before a message left. The relay offers it again. |
 | `send-limit` | A message waits because of the limits. |
+| `account-restricted` | WhatsApp has restricted this account (code 463). Messages wait for 24 hours. |
 | `sent-log-error` | The log of sent messages can't be written, so nothing is sent. |
 | `outbox-error`, `relay-settlement-error` | A request to the relay failed. It is made again. |
 | `auth-locked` | Another process uses this login. |
+
+After `recipient-unconfirmed`, `not-sent` or `sent-log-error` the device sends nothing for 5 seconds, and twice as long each time it happens again, up to 10 minutes. It still reads meanwhile, but the relay shows it as away.
 
 If the connector is killed or the machine loses power in the moment a message arrives, that message can be lost, although WhatsApp shows it as delivered.

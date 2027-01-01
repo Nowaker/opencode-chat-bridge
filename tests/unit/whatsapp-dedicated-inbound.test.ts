@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { proto, WAMessageStatus } from "baileys"
+import { proto } from "baileys"
 import type { WAMessage } from "baileys"
 import { RelayError } from "../../src/relay/client"
 import type { InboundRequest, InboundResponse } from "../../src/relay/types"
@@ -95,6 +95,7 @@ const unreadable = (id: string, how: How = {}): WAMessage => ({ ...message(undef
 
 function sent(messageId: string, { asks = true, at = now - MINUTE, chat = ben.jid, outboxId = `obx_${messageId}`, state = "confirmed" }: { asks?: boolean; at?: number; chat?: string; outboxId?: string; state?: "confirmed" | "sending" } = {}): string {
   store.begin({ outboxId, messageId, chat, kind: "message", asks, at })
+  store.sendOver()
   if (state === "confirmed") {
     store.learn(messageId, state, now)
     store.toldRelay(outboxId)
@@ -289,7 +290,7 @@ describe("the message after a question", () => {
   test("a Reply to that question asks again, because it says no more", () => {
     const f = device()
     sent("W1", { outboxId: `${WHICH}WHICH`, asks: false })
-    f.take(message(reply("W1", "[AI] Which of my questions", "the first"), { id: "AGAIN" }))
+    f.take(message(reply("W1", "[AI] More than one of my questions", "the first"), { id: "AGAIN" }))
     expect([f.kept(), store.nextUnclear()?.eventId]).toEqual([[], "AGAIN"])
   })
 
@@ -405,18 +406,17 @@ describe("handing over to the relay", () => {
 
   test("so does a phone's receipt that comes late, and a late refusal by WhatsApp counts as one", async () => {
     const f = device()
-    for (const id of ["LATE", "REFUSED", "RESTRICTED"]) sent(id, { state: "sending" })
+    for (const id of ["LATE", "TAKEN", "REFUSED", "RESTRICTED"]) sent(id, { state: "sending" })
     sent("W1", { state: "sending", outboxId: `${WHICH}X` })
     const key = (id: string) => ({ remoteJid: ben.lid, fromMe: true, id })
     f.inbound.receipts([{ key: key("LATE"), receipt: {} }, { key: key("W1"), receipt: {} }, { key: key("NOT-OURS"), receipt: {} }])
-    f.inbound.refusals([
-      { key: key("REFUSED"), update: { status: WAMessageStatus.ERROR, messageStubParameters: ["479"] } },
-      { key: key("RESTRICTED"), update: { status: WAMessageStatus.ERROR, messageStubParameters: ["463"] } },
-      { key: key("LATE"), update: { status: WAMessageStatus.READ } },
-    ])
+    f.inbound.lateAnswer("TAKEN", undefined)
+    f.inbound.lateAnswer("REFUSED", 479)
+    f.inbound.lateAnswer("RESTRICTED", 463)
+    f.inbound.lateAnswer("LATE", 479)
     f.acks.push(new RelayError("nobody there"))
     await f.forward()
-    expect(f.calls).toEqual(["ack obx_LATE LATE", "ack obx_LATE LATE"])
+    expect(f.calls).toEqual(["ack obx_LATE LATE", "ack obx_LATE LATE", "ack obx_TAKEN TAKEN"])
     expect(["obx_LATE", "obx_REFUSED", "obx_RESTRICTED"].map((id) => store.sent(id)?.state)).toEqual(["confirmed", "refused", "restricted"])
     expect(store.held("message", now)?.reason).toBe("restricted")
   })

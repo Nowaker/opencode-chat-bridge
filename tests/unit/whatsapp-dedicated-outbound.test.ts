@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { RelayClient, RelayError } from "../../src/relay/client"
 import type { OutboxItem } from "../../src/relay/types"
 import type { DeviceGroup } from "../../src/whatsapp/dedicated-config"
-import { DedicatedOutbound } from "../../src/whatsapp/dedicated-outbound"
+import { DedicatedOutbound, SendPause } from "../../src/whatsapp/dedicated-outbound"
 import type { Outgoing, SendOutcome } from "../../src/whatsapp/dedicated-provider"
 import { DAY_MS, DeviceStore } from "../../src/whatsapp/dedicated-store"
 import { SentLogError } from "../../src/whatsapp/sent-log"
@@ -30,7 +30,11 @@ afterEach(() => {
 })
 
 /** One connection's sending side. `outcome`: what becomes of a message once it may leave; without one the process dies there. */
-function device({ group, polling, stop = new AbortController() }: { group?: DeviceGroup; polling?: Pick<RelayClient, "outbox">; stop?: AbortController } = {}) {
+function device({ group, polling, stop = new AbortController(), pause = new SendPause() }: {
+  group?: DeviceGroup; polling?: Pick<RelayClient, "outbox">; stop?: AbortController; pause?: SendPause
+} = {}) {
+  const waits: number[] = []
+  let lookUps = 0
   const sends: Omit<Outgoing, "commit">[] = []
   const lines: SentLine[] = []
   const settled: unknown[] = []
@@ -45,6 +49,7 @@ function device({ group, polling, stop = new AbortController() }: { group?: Devi
     signal: stop.signal,
     provider: {
       async send({ commit, ...message }) {
+        lookUps++
         const { outcome } = fake
         if (outcome !== "crash" && (outcome.kind === "not-sent" || outcome.kind === "unconfirmed" || outcome.kind === "unavailable")) return outcome
         try {
@@ -59,7 +64,12 @@ function device({ group, polling, stop = new AbortController() }: { group?: Devi
       },
     },
   }, {
-    store, now: () => now, status: (status) => statuses.push(status),
+    store, now: () => now, pause, status: (status) => statuses.push(status),
+    async wait(ms) {
+      if (ms <= 0) return
+      waits.push(ms)
+      now += ms
+    },
     log: { append(line) { if (fake.logFails) throw new SentLogError(); lines.push(line) } },
     relay: {
       async ack(...call) { settle("ack", ...call) },
@@ -72,7 +82,7 @@ function device({ group, polling, stop = new AbortController() }: { group?: Devi
       return { items: (items ?? []) as OutboxItem[], typingRooms: [] }
     } },
   })
-  return { sends, lines, settled, statuses, offers, fake, outbound, deliver: (value: unknown) => outbound.deliver(value) }
+  return { lookUps: () => lookUps, waits, sends, lines, settled, statuses, offers, fake, outbound, deliver: (value: unknown) => outbound.deliver(value) }
 }
 function restart(): void {
   store[Symbol.dispose]()
@@ -181,8 +191,10 @@ describe("what surely did not leave can go out later", () => {
     f.fake.outcome = { kind: "not-sent" }
     await f.deliver(item)
     f.fake.outcome = { kind: "unconfirmed" }
+    now += MINUTE
     await f.deliver(item)
     f.fake.outcome = { kind: "confirmed" }
+    now += MINUTE
     await f.deliver(item)
     expect(f.settled).toEqual([notSent("not sent", false), notSent("WhatsApp did not say who the chat leads to", false), ["ack", "obx_1", "M1"]])
     expect(f.statuses).toEqual(["not-sent", "recipient-unconfirmed"])
@@ -194,6 +206,7 @@ describe("what surely did not leave can go out later", () => {
     await f.deliver(item)
     expect([f.sends, f.statuses, store.sent("obx_1")]).toEqual([[], ["sent-log-error"], null])
     f.fake.logFails = false
+    now += MINUTE
     await f.deliver(item)
     expect(f.settled).toEqual([notSent("the log of sent messages cannot be written", false), ["ack", "obx_1", "M1"]])
   })
@@ -223,15 +236,19 @@ describe("limits", () => {
     const f = device()
     f.fake.outcome = { kind: "refused", code: 463 }
     await f.deliver({ ...item, outboxId: "obx_0" })
+    const refused = ["nack", "obx_0", "WhatsApp refused the message (code 463)", true, undefined, { refusalReason: "account-restricted", retryAt: start + DAY_MS }]
+    expect(f.settled).toEqual([refused])
     now += 60 * MINUTE
     await f.deliver(item)
-    expect(f.settled.at(-1)).toEqual(notSent("WhatsApp restricted this account (code 463)", false, { refusalReason: "send-limit", retryAt: start + DAY_MS }))
+    expect(f.settled.at(-1)).toEqual(notSent("WhatsApp restricted this account (code 463)", false, { refusalReason: "account-restricted", retryAt: start + DAY_MS }))
     await f.deliver({ ...item, outboxId: "obx_2", kind: "reply" })
     await f.deliver({ ...item, outboxId: "obx_3", kind: "reply" })
     expect(f.sends).toHaveLength(2)
-    // The refused one is told the same again.
+    expect(f.statuses).toEqual(["send-refused", "account-restricted", "send-refused", "account-restricted"])
+    // The refused one is told the same again, and after a day without a time.
+    now = start + 2 * DAY_MS
     await f.deliver({ ...item, outboxId: "obx_0" })
-    expect(f.settled.at(-1)).toEqual(["nack", "obx_0", "WhatsApp refused the message (code 463)", true, undefined, { refusalReason: undefined, retryAt: undefined }])
+    expect(f.settled.at(-1)).toEqual([...refused.slice(0, 5), { refusalReason: "account-restricted", retryAt: undefined }])
   })
 })
 
@@ -243,12 +260,12 @@ describe("asking back", () => {
     store.keep(unclear)
     f.offers.push([], [])
     await f.outbound.poll()
-    expect(f.sends).toEqual([{ chat: ben.jid, text: "[AI] Which of my questions do you mean? Please use Reply on it.", quoted: { eventId: "WHICH", participant: ben.lid, typed: "Yes." } }])
+    expect(f.sends).toEqual([{ chat: ben.jid, text: "[AI] More than one of my questions is open. Please press Reply on the one you mean and answer there.", quoted: { eventId: "WHICH", participant: ben.lid, typed: "Yes." } }])
     expect(f.lines).toMatchObject([{ kind: "notice", session: "" }])
     expect([f.settled, store.nextUnclear()]).toEqual([[], undefined])
   })
 
-  test("not a second time after a crash, and again after a minute when it did not get out", async () => {
+  test("not a second time after a crash, and again when it did not get out", async () => {
     store.keep(unclear)
     const before = device()
     before.fake.outcome = { kind: "not-sent" }
@@ -263,6 +280,36 @@ describe("asking back", () => {
     const after = device()
     await after.outbound.poll()
     expect([after.sends, store.nextUnclear()]).toEqual([[], undefined])
+  })
+})
+
+describe("after a try that came to nothing", () => {
+  test("the device waits before it asks for work again, longer each time, and starts over after a success", async () => {
+    const pause = new SendPause()
+    const f = device({ pause })
+    f.fake.outcome = { kind: "unconfirmed" }
+    f.offers.push(...Array.from({ length: 9 }, () => [item, { ...item, outboxId: "obx_2" }]))
+    await f.outbound.poll()
+    expect(f.waits).toEqual([5, 10, 20, 40, 80, 160, 320, 600, 600].map((seconds) => seconds * 1_000))
+    // Only the first item of each offer asks WhatsApp anything; the other is given back.
+    expect([f.lookUps(), f.settled.length]).toEqual([9, 18])
+
+    // The next connection keeps the pause.
+    pause.extend(now)
+    const next = device({ pause })
+    next.offers.push([item])
+    await next.outbound.poll()
+    expect([next.waits, next.settled]).toEqual([[600_000], [["ack", "obx_1", "M1"]]])
+    pause.extend(now)
+    expect(pause.until).toBe(now + 5_000)
+  })
+
+  test("a chat that leads elsewhere is no reason to wait", async () => {
+    const f = device()
+    f.fake.outcome = { kind: "unavailable", reason: "somebody else" }
+    f.offers.push([item], [item])
+    await f.outbound.poll()
+    expect(f.waits).toEqual([])
   })
 })
 

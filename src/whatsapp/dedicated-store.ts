@@ -62,6 +62,8 @@ const INBOX_COLUMNS = "event_id AS eventId, chat, participant, typed, posted_at 
 /** What a device has sent, and what it was sent for the AI. It outlives the process, so a restart repeats and loses nothing. */
 export class DeviceStore {
   private readonly database: Database
+  /** The message that is being sent right now: nobody can have read it yet. */
+  private underWay: string | undefined
 
   constructor(directory: string) {
     const path = join(directory, "device.sqlite")
@@ -130,16 +132,30 @@ export class DeviceStore {
     if (until > now) return { reason: "limit", until }
   }
 
+  /** Until when no message goes out because WhatsApp has restricted the account. */
+  restrictedUntil(now: number): number | undefined {
+    const hold = this.held("message", now)
+    return hold?.reason === "restricted" ? hold.until : undefined
+  }
+
   begin({ outboxId, messageId, chat, kind, asks, at }: SentMessage): void {
     this.database.run("INSERT INTO sent (outbox_id, message_id, chat, kind, asks, at) VALUES (?, ?, ?, ?, ?, ?)", [outboxId, messageId, chat, kind, asks ? 1 : 0, at])
+    this.underWay = messageId
   }
 
   /**
    * What became of a message. WhatsApp says so right away, or a phone does later, or somebody answers it. The first word
-   * counts. A restriction lasts from the moment it is heard of.
+   * counts. A restriction lasts from the moment it is heard of, and a message was out at the latest when WhatsApp took it.
    */
   learn(messageId: string, state: Exclude<SentState, "sending">, now: number): void {
-    this.database.run("UPDATE sent SET state = ?1, at = CASE ?1 WHEN 'restricted' THEN max(at, ?3) ELSE at END WHERE message_id = ?2 AND state = 'sending'", [state, messageId, now])
+    const since = state === "restricted" || messageId === this.underWay ? now : 0
+    if (messageId === this.underWay) this.underWay = undefined
+    this.database.run("UPDATE sent SET state = ?, at = max(at, ?) WHERE message_id = ? AND state = 'sending'", [state, since, messageId])
+  }
+
+  /** The send is over, whatever came of it. */
+  sendOver(): void {
+    this.underWay = undefined
   }
 
   /** The oldest message that arrived without the relay knowing it. */
@@ -170,7 +186,7 @@ export class DeviceStore {
     const passed = open.filter((question) => question.passed === 0).map(({ messageId }) => messageId)
     for (const messageId of passed) this.database.run("UPDATE sent SET passed = 1 WHERE message_id = ?", [messageId])
     const last = open.at(-1)
-    if (!last || last.passed === 1 || at - last.at < READING_MS) return { asked: { kind: "nothing" }, passed }
+    if (!last || last.passed === 1 || last.messageId === this.underWay || at - last.at < READING_MS) return { asked: { kind: "nothing" }, passed }
     return { asked: open.length === 1 ? { kind: "one", messageId: last.messageId } : { kind: "several" }, passed }
   }
 

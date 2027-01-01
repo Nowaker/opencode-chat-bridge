@@ -168,9 +168,12 @@ export interface NackRequest {
   /** True when the platform refused the message; false when it may yet go through. */
   definite: boolean
   beforeSend?: "title-guard"
-  /** WhatsApp: `send-limit` is not to be offered before `retryAt`; `chat-unavailable`: the chat no longer leads to exactly the expected people. */
-  refusalReason?: "send-limit" | "invalid-item" | "chat-unavailable"
-  /** ms since the epoch. */
+  /**
+   * WhatsApp: `send-limit` is not to be offered before `retryAt`; `chat-unavailable`: the chat no longer leads to exactly
+   * the expected people; `account-restricted`: WhatsApp refused it with code 463, or it waits because of that.
+   */
+  refusalReason?: "send-limit" | "invalid-item" | "chat-unavailable" | "account-restricted"
+  /** ms since the epoch. On a definite `account-restricted`: until when the account holds messages back, not when to offer this one. */
   retryAt?: number
 }
 

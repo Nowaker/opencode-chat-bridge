@@ -91,7 +91,7 @@ function fakeWire(group: DeviceGroup = { jid: groupJid, reads: "person" }) {
   })
   const provider = dedicatedProvider({ ownerJid: anna.jid, chats: { personJid: ben.jid, personLid: ben.lid, group } }, auth, (options) => openWire(socketOptions = options))(version)
   return {
-    ev, provider, writes, quotes, commits, stored, hooks, failWrites() { writable = false }, options: () => socketOptions,
+    ev, ws, provider, writes, quotes, commits, stored, hooks, failWrites() { writable = false }, options: () => socketOptions,
     setMembers(value: GroupMetadata) { metadata = value }, setLid(value: string | undefined) { lid = value },
     answerWith(rule: typeof answer) { answer = rule },
     send(chat: string = ben.jid, more: Partial<Outgoing> = {}, signal = never) {
@@ -192,6 +192,19 @@ test("nothing leaves when its id can't be written down, or once the connector is
   expect([fake.writes, fake.commits]).toEqual([[], []])
 })
 
+test("what WhatsApp says too late is passed on, but not what the send itself waits for", async () => {
+  const fake = fakeWire()
+  const late: [string, number | undefined][] = []
+  fake.provider.onLateAnswer((id, code) => late.push([id, code]))
+  const ack = (id: string, more = {}): void => { fake.ws.emit("CB:ack,class:message", { tag: "ack", attrs: { id, class: "message", ...more } }) }
+  fake.hooks.written = async (id) => ack(id)
+  await fake.send()
+  expect(late).toEqual([])
+  ack("EARLIER")
+  ack("REFUSED", { error: "463" })
+  expect(late).toEqual([["EARLIER", undefined], ["REFUSED", 463]])
+})
+
 test("a stop waits for the answer to a message that is out", async () => {
   const fake = fakeWire()
   const stop = new AbortController()
@@ -276,7 +289,7 @@ async function logins(codes: number[], newest: WAVersion[] = []) {
   const announced: (WAVersion | undefined)[] = []
   let now = 0
   const exit = await runDedicatedConnection({
-    ownerJid: anna.jid, signal: never, now: () => now, ingest() {}, receipts() {}, refusals() {}, newestVersion: async () => newest.shift(),
+    ownerJid: anna.jid, signal: never, now: () => now, ingest() {}, receipts() {}, lateAnswer() {}, newestVersion: async () => newest.shift(),
     status: (status) => statuses.push(status),
     openProvider: (current) => {
       announced.push(current)
@@ -319,7 +332,7 @@ test("sends only after open and drain but takes messages from the start, backs o
   let attempts = 0
   let now = 2000
   const running = runDedicatedConnection({
-    ownerJid: anna.jid, signal: never, now: () => now, ingest: ({ type }) => { ingested.push(type) }, receipts() {}, refusals() {},
+    ownerJid: anna.jid, signal: never, now: () => now, ingest: ({ type }) => { ingested.push(type) }, receipts() {}, lateAnswer() {},
     newestVersion: async () => { throw new Error("only a refused version needs a newer one") },
     status: (status) => statuses.push(status),
     openProvider: () => {

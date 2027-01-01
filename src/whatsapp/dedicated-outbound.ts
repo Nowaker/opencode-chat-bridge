@@ -10,11 +10,11 @@ import type { DeviceStore, Hold, SentKind, SentRow } from "./dedicated-store"
 import { SentLogError } from "./sent-log"
 import type { SentLog } from "./sent-log"
 
-const WHICH_QUESTION = "Which of my questions do you mean? Please use Reply on it."
-/** A question that did not get out is not tried again at every turn: each try asks WhatsApp something first. */
-const WHICH_PAUSE_MS = 60_000
+const WHICH_QUESTION = "More than one of my questions is open. Please press Reply on the one you mean and answer there."
+const FIRST_PAUSE_MS = 5_000
+const LONGEST_PAUSE_MS = 600_000
 
-type OutboundStatus = "outbox-error" | "relay-settlement-error" | "send-uncertain" | "send-refused" | "send-limit" | "not-sent" | "recipient-unconfirmed" | "chat-unavailable" | "sent-log-error"
+type OutboundStatus = "outbox-error" | "relay-settlement-error" | "send-uncertain" | "send-refused" | "send-limit" | "not-sent" | "recipient-unconfirmed" | "chat-unavailable" | "account-restricted" | "sent-log-error"
 type Item = { readonly outboxId: string; readonly chat: string; readonly replyTo: string; readonly text: string; readonly kind: SentKind; readonly session: string; readonly asks: boolean }
 type Settlement =
   | { readonly kind: "sent" | "uncertain"; readonly messageId: string }
@@ -22,13 +22,30 @@ type Settlement =
 
 const INVALID: Settlement = { kind: "not-sent", error: "invalid item", definite: true, refusalReason: "invalid-item" }
 
-function refused(code: number | undefined): Settlement {
-  return { kind: "not-sent", error: `WhatsApp refused the message${code === undefined ? "" : ` (code ${code})`}`, definite: true }
+const NOT_SENT: Settlement = { kind: "not-sent", error: "not sent", definite: false }
+
+/**
+ * Every try asks WhatsApp who is there, and the relay offers what didn't leave again for a day. So after a try that came
+ * to nothing the device sends nothing for a while, longer each time. It outlives a connection.
+ */
+export class SendPause {
+  until = 0
+  private next = FIRST_PAUSE_MS
+
+  extend(now: number): void {
+    this.until = now + this.next
+    this.next = Math.min(LONGEST_PAUSE_MS, this.next * 2)
+  }
+
+  end(): void {
+    this.until = 0
+    this.next = FIRST_PAUSE_MS
+  }
 }
 
 function held({ reason, until }: Hold): Settlement {
   return { kind: "not-sent", error: reason === "restricted" ? `WhatsApp restricted this account (code ${RESTRICTED_CODE})` : "send limit reached",
-    definite: false, refusalReason: "send-limit", retryAt: until }
+    definite: false, refusalReason: reason === "restricted" ? "account-restricted" : "send-limit", retryAt: until }
 }
 
 function outboxId(value: unknown): value is string {
@@ -37,8 +54,6 @@ function outboxId(value: unknown): value is string {
 
 /** Sends what the relay offers, each item once, for as long as one connection to WhatsApp lasts. */
 export class DedicatedOutbound {
-  private whichAfter = 0
-
   constructor(
     private readonly config: Pick<DedicatedConfig, "personJid" | "group">,
     private readonly connection: { readonly provider: Pick<Provider, "send">; readonly signal: AbortSignal },
@@ -48,6 +63,8 @@ export class DedicatedOutbound {
       readonly relay: Pick<RelayClient, "ack" | "nack" | "markUncertain">
       readonly polling: Pick<RelayClient, "outbox">
       readonly now: () => number
+      readonly pause: SendPause
+      readonly wait: (ms: number, signal: AbortSignal) => Promise<void>
       readonly status: (status: OutboundStatus) => void
     },
   ) {}
@@ -77,19 +94,29 @@ export class DedicatedOutbound {
     switch (state) {
       case "confirmed": return { kind: "sent", messageId }
       case "sending": return { kind: "uncertain", messageId }
-      case "refused": return refused(undefined)
-      case "restricted": return refused(RESTRICTED_CODE)
+      case "refused": return this.refused(undefined)
+      case "restricted": return this.refused(RESTRICTED_CODE)
       default: return state satisfies never
     }
   }
 
+  private refused(code: number | undefined): Settlement {
+    const { store, now } = this.dependencies
+    return {
+      kind: "not-sent", error: `WhatsApp refused the message${code === undefined ? "" : ` (code ${code})`}`, definite: true,
+      ...(code === RESTRICTED_CODE && { refusalReason: "account-restricted", retryAt: store.restrictedUntil(now()) }),
+    }
+  }
+
   private async submit({ outboxId, chat, replyTo, text, kind, session, asks }: Item): Promise<Settlement> {
-    const { connection: { provider, signal }, dependencies: { store, log, now, status } } = this
+    const { connection: { provider, signal }, dependencies: { store, log, now, pause, status } } = this
     const hold = store.held(kind, now())
     if (hold) {
-      status("send-limit")
+      status(hold.reason === "restricted" ? "account-restricted" : "send-limit")
       return held(hold)
     }
+    // The rest of what the relay had offered when the pause began.
+    if (now() < pause.until) return NOT_SENT
     let messageId = ""
     let failure: unknown
     const outcome: SendOutcome = await provider.send({
@@ -109,10 +136,23 @@ export class DedicatedOutbound {
     }, signal)
     if (failure !== undefined) {
       store.release(outboxId)
+      store.sendOver()
       if (!(failure instanceof SentLogError)) throw failure
       status("sent-log-error")
+      pause.extend(now())
       return { kind: "not-sent", error: failure.message, definite: false }
     }
+    try {
+      return this.outcome(outcome, outboxId, messageId)
+    } finally {
+      store.sendOver()
+    }
+  }
+
+  private outcome(outcome: SendOutcome, outboxId: string, messageId: string): Settlement {
+    const { store, now, pause, status } = this.dependencies
+    if (outcome.kind === "unconfirmed" || outcome.kind === "not-sent") pause.extend(now())
+    else if (outcome.kind !== "unavailable") pause.end()
     switch (outcome.kind) {
       case "confirmed":
         store.learn(messageId, "confirmed", now())
@@ -127,7 +167,7 @@ export class DedicatedOutbound {
       case "refused":
         status("send-refused")
         store.learn(messageId, outcome.code === RESTRICTED_CODE ? "restricted" : "refused", now())
-        return refused(outcome.code)
+        return this.refused(outcome.code)
       case "unavailable":
         status("chat-unavailable")
         return { kind: "not-sent", error: outcome.reason, definite: true, refusalReason: "chat-unavailable" }
@@ -137,7 +177,7 @@ export class DedicatedOutbound {
       case "not-sent":
         status("not-sent")
         store.release(outboxId)
-        return { kind: "not-sent", error: "not sent", definite: false }
+        return NOT_SENT
       default: return outcome satisfies never
     }
   }
@@ -168,24 +208,23 @@ export class DedicatedOutbound {
   private async askWhich(): Promise<void> {
     const { store, now } = this.dependencies
     const item = store.nextUnclear()
-    if (!item || now() < this.whichAfter) return
+    if (!item) return
     const { eventId, chat, postedAt } = item
     const id = `${WHICH}${eventId}`
     if (!store.sent(id) && postedAt > now() - DAY_MS) {
       const text = oneAiMessage(WHICH_QUESTION) ?? ""
       const settlement = await this.submit({ outboxId: id, chat, replyTo: eventId, text, kind: "notice", session: "", asks: false })
-      if (settlement.kind === "not-sent" && !settlement.definite) {
-        this.whichAfter = now() + WHICH_PAUSE_MS
-        return
-      }
+      if (settlement.kind === "not-sent" && !settlement.definite) return
     }
     store.settle(eventId)
   }
 
   async poll(): Promise<void> {
-    const { connection: { signal }, dependencies: { polling, status } } = this
+    const { connection: { signal }, dependencies: { now, pause, polling, status, wait } } = this
     let reachable = true
     while (!signal.aborted) {
+      await wait(pause.until - now(), signal)
+      if (signal.aborted) return
       await this.askWhich()
       if (signal.aborted) return
       try {

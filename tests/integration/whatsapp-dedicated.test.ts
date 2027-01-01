@@ -175,6 +175,8 @@ test("a wrong phone is refused by name, and both devices are set up without a nu
   await setup.link("ben", ben)
   const { exit, output } = await setup.configure(...logs, "--group", both.subject)
   expect({ exit, output }).toEqual({ exit: 0, output: expect.stringContaining('Group "Notes": anna and ben.') })
+  expect(await setup.configure(...logs, "--messages-to", "everybody")).toMatchObject({ exit: 2 })
+  expect(await setup.configure(...logs, "--messages-to", "group")).toEqual({ exit: 2, output: "Messages can only go to a group that holds both people. Name one with --group.\n" })
   expect(output).not.toMatch(/\d{5,}|@/)
 }, 90_000)
 
@@ -273,7 +275,7 @@ test("a reaction answers the message it is on, and a message that could answer t
   const [first, second] = [await ask("Milk?"), await ask("Bread?")]
   await relay.settled.first(({ chatEventId }) => chatEventId === second)
   await whatsapp.write(ben, anna, { conversation: "Yes." }, { id: "UNCLEAR", attrs: later })
-  const { message } = await whatsapp.phoneOf(ben).read.first((read) => text(read.message)?.includes("Which of my questions") === true)
+  const { message } = await whatsapp.phoneOf(ben).read.first((read) => text(read.message)?.includes("More than one of my questions") === true)
   expect(message.extendedTextMessage?.contextInfo).toMatchObject({ stanzaId: "UNCLEAR", quotedMessage: { conversation: "Yes." } })
   // A phone names the message it reacts to as its own account sees it.
   await whatsapp.write(ben, anna, { reactionMessage: { key: { remoteJid: number(anna), fromMe: false, id: first }, text: "👍" } }, { id: "REACTION" })
@@ -464,13 +466,13 @@ test("once WhatsApp restricts the account, the next message waits for a day, als
   whatsapp.answerMessages(() => ({ error: "463" }))
   const first = await setup.connect("anna")
   const refused = relay.offer(number(ben), "one")
-  expect(await relay.settled.first(() => true)).toEqual({ as: "nack", outboxId: refused, error: "WhatsApp refused the message (code 463)", definite: true })
+  expect(await relay.settled.first(() => true)).toEqual({ as: "nack", outboxId: refused, error: "WhatsApp refused the message (code 463)", definite: true, refusalReason: "account-restricted", retryAt: expect.any(Number) })
   first.stop()
   expect(await first.exited).toBe(0)
   await setup.connect("anna")
   const held = relay.offer(number(ben), "two")
   expect(await relay.settled.first(({ outboxId }) => outboxId === held)).toEqual({
-    as: "nack", outboxId: held, error: "WhatsApp restricted this account (code 463)", definite: false, refusalReason: "send-limit", retryAt: expect.any(Number),
+    as: "nack", outboxId: held, error: "WhatsApp restricted this account (code 463)", definite: false, refusalReason: "account-restricted", retryAt: expect.any(Number),
   })
   expect(setup.sent("anna")).toHaveLength(1)
 }, 60_000)

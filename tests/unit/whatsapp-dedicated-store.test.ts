@@ -31,6 +31,7 @@ let count = 0
 function send(at: number, { kind = "message", asks = false, room = chat }: { kind?: SentKind; asks?: boolean; room?: string } = {}): string {
   const messageId = `M${++count}`
   store.begin({ outboxId: `obx_${messageId}`, messageId, chat: room, kind, asks, at })
+  store.sendOver()
   return messageId
 }
 
@@ -129,6 +130,16 @@ describe("what a plain message answers", () => {
     store.reopenQuestions([question])
     store.accepted({ ...item, request: { ...request, replyToEventId: earlier } })
     expect(store.passQuestions(chat, now + 6_000).asked).toEqual({ kind: "one", messageId: question })
+  })
+
+  test("nothing while the question is still being sent, and its time is when WhatsApp took it", () => {
+    store.begin({ outboxId: "obx_slow", messageId: "SLOW", chat, kind: "message", asks, at: now })
+    expect(store.passQuestions(chat, now + 10_000).asked).toEqual({ kind: "nothing" })
+    store.reopenQuestions(["SLOW"])
+    store.learn("SLOW", "confirmed", now + 12_000)
+    store.sendOver()
+    expect(store.passQuestions(chat, now + 11_000).passed).toEqual([])
+    expect(store.passQuestions(chat, now + 20_000).asked).toEqual({ kind: "one", messageId: "SLOW" })
   })
 
   test("unclear with two open questions, and nothing once somebody wrote after the last of them", () => {

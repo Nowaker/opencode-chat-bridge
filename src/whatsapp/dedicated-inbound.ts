@@ -1,4 +1,3 @@
-import { WAMessageStatus } from "baileys"
 import type { BaileysEventMap, WAMessage } from "baileys"
 import { RelayError } from "../relay/client"
 import type { RelayClient } from "../relay/client"
@@ -52,13 +51,11 @@ export class DedicatedInbound {
     this.arrived.resolve()
   }
 
-  /** WhatsApp can also refuse a message after this device has stopped waiting for its answer. */
-  refusals(updates: BaileysEventMap["messages.update"]): void {
+  /** WhatsApp can also answer after this device has stopped waiting for it. */
+  lateAnswer(messageId: string, code: number | undefined): void {
     const { store, now } = this.dependencies
-    for (const { key, update } of updates) {
-      if (!key.fromMe || !key.id || update.status !== WAMessageStatus.ERROR) continue
-      store.learn(key.id, Number(update.messageStubParameters?.[0]) === RESTRICTED_CODE ? "restricted" : "refused", now())
-    }
+    store.learn(messageId, code === undefined ? "confirmed" : code === RESTRICTED_CODE ? "restricted" : "refused", now())
+    this.arrived.resolve()
   }
 
   private takeOne(message: WAMessage, owner: Aliases): void {

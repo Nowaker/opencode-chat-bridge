@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { lstatSync, realpathSync, writeSync } from "node:fs"
 import { dirname } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 import { ensurePrivateDir } from "../src/otp/private-files"
 import { RelayClient } from "../src/relay/client"
 import { DedicatedRefusal, loadDedicatedConfig } from "../src/whatsapp/dedicated-config"
@@ -32,7 +33,7 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
   process.umask(0o077)
   const config = loadDedicatedConfig(path)
   silenceDedicatedConsole()
-  const [{ lockDedicatedAuth, loadDedicatedAuth }, { runDedicatedConnection }, { DedicatedInbound }, { DedicatedOutbound }, { dedicatedProvider, newestVersion }] = await Promise.all([
+  const [{ lockDedicatedAuth, loadDedicatedAuth }, { runDedicatedConnection }, { DedicatedInbound }, { DedicatedOutbound, SendPause }, { dedicatedProvider, newestVersion }] = await Promise.all([
     import("../src/whatsapp/dedicated-auth"), import("../src/whatsapp/dedicated-connection"), import("../src/whatsapp/dedicated-inbound"),
     import("../src/whatsapp/dedicated-outbound"), import("../src/whatsapp/dedicated-provider"),
   ])
@@ -48,6 +49,11 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
   const log = new SentLog(config.sentLog, config.account)
   const relay = new RelayClient(config.relaySocketPath)
   const inbound = new DedicatedInbound(config, { store, relay, now: Date.now, pause: Bun.sleep, status })
+  const pause = new SendPause()
+  const wait = async (ms: number, signal: AbortSignal): Promise<void> => {
+    // It rejects only when the connection ends, and then there is nothing to wait for.
+    if (ms > 0) await sleep(ms, undefined, { signal }).catch(() => {})
+  }
   const stop = new AbortController()
   const requestStop = (): void => stop.abort()
   // Everything this script starts is awaited, so this can only be a request of Baileys' own that failed. It reports a lost
@@ -75,7 +81,7 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
         openProvider: dedicatedProvider({ ownerJid: config.ownerJid, chats: config }, auth),
         ingest: (upsert, owner) => inbound.take(upsert, owner),
         receipts: (updates) => inbound.receipts(updates),
-        refusals: (updates) => inbound.refusals(updates),
+        lateAnswer: (messageId, code) => inbound.lateAnswer(messageId, code),
         runLive: ({ provider, signal }) => {
           // Only the long poll ends with the connection. What became of a message still reaches the relay.
           const polling = new RelayClient(config.relaySocketPath, Object.assign(
@@ -84,7 +90,7 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
             }),
             { preconnect: fetch.preconnect },
           ))
-          return new DedicatedOutbound(config, { provider, signal }, { store, log, relay, polling, now: Date.now, status }).poll()
+          return new DedicatedOutbound(config, { provider, signal }, { store, log, relay, polling, now: Date.now, pause, wait, status }).poll()
         },
       })
       if (!failed) return exit

@@ -51,12 +51,18 @@ export interface Provider {
   close(): Promise<void>
   groups(): Promise<GroupMetadata[]>
   send(message: Outgoing, signal: AbortSignal): Promise<SendOutcome>
+  /** What WhatsApp says of a message after `send` has stopped waiting for it. `code`: why it was refused. */
+  onLateAnswer(listener: (messageId: string, code: number | undefined) => void): void
 }
 
 type BaileysSocket = ReturnType<typeof makeWASocket>
 type WireSocket = Pick<BaileysSocket, "ev" | "end" | "executeUSyncQuery" | "groupFetchAllParticipating" | "groupMetadata" | "messageMutex" | "registerSocketEndHandler" | "sendMessage" | "sendPresenceUpdate"> & {
   readonly authState: Pick<AuthenticationState, "creds">
-  readonly ws: { readonly isClosed: boolean; once(event: "close", callback: () => void): unknown }
+  readonly ws: {
+    readonly isClosed: boolean
+    once(event: "close", callback: () => void): unknown
+    on(event: "CB:ack,class:message", callback: (node: BinaryNode) => void): unknown
+  }
   readonly waitForMessage: (id: string, timeoutMs: number) => Promise<BinaryNode | undefined>
 }
 export type OpenWire = (options: Parameters<typeof makeWASocket>[0]) => WireSocket
@@ -122,6 +128,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       })
       return operationResult
     }
+    let awaited: string | undefined
     /** When a connection ends, Baileys can leave a send or the wait for its answer hanging for half a minute. */
     const ended = Promise.withResolvers<undefined>()
     let verifiedGroup: GroupMetadata | undefined
@@ -160,6 +167,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
      */
     async function submit({ jid, is, readers, metadata }: Target, { text, quoted, commit }: Outgoing, signal: AbortSignal): Promise<SendOutcome> {
       const id = generateMessageIDV2(socket.authState.creds.me?.id)
+      awaited = id
       let committed = false
       // Baileys encrypts for both accounts side by side, and one refusal has to stop both.
       let refused = false
@@ -199,6 +207,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       } catch {
         return { kind: committed ? "uncertain" : "not-sent" }
       } finally {
+        awaited = undefined
         onEncrypt = undefined
         verifiedGroup = undefined
       }
@@ -302,6 +311,12 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       },
       async groups() {
         return Object.values(await socket.groupFetchAllParticipating())
+      },
+      onLateAnswer(listener) {
+        // Baileys reports a refusal as an event of its own, but not that WhatsApp took a message.
+        socket.ws.on("CB:ack,class:message", ({ attrs: { id, error } }) => {
+          if (id && id !== awaited) listener(id, error === undefined ? undefined : Number(error))
+        })
       },
       send(message, signal) {
         return inTurn(async () => {

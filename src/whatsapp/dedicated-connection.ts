@@ -24,7 +24,7 @@ type ConnectionOptions = {
   readonly ingest: (upsert: Upsert, owner: Aliases) => void
   /** What WhatsApp says later about messages of this device's. */
   readonly receipts: (updates: Updates["message-receipt.update"]) => void
-  readonly refusals: (updates: Updates["messages.update"]) => void
+  readonly lateAnswer: (messageId: string, code: number | undefined) => void
   /** Sends, until the signal says that the connection is over. */
   readonly runLive: (live: { readonly provider: Provider; readonly signal: AbortSignal }) => Promise<void>
 }
@@ -97,12 +97,11 @@ async function runConnection(options: ConnectionOptions, version: WAVersion | un
     options.ingest(event, owner)
   })
   const receipts = recorded(options.receipts)
-  const refusals = recorded(options.refusals)
 
   provider.ev.on("connection.update", connection)
   provider.ev.on("messages.upsert", upsert)
   provider.ev.on("message-receipt.update", receipts)
-  provider.ev.on("messages.update", refusals)
+  provider.onLateAnswer((messageId, code) => recorded(() => options.lateAnswer(messageId, code))(undefined))
   options.signal.addEventListener("abort", stop, { once: true })
   if (options.signal.aborted) stop()
   const outcome = await closed.promise
@@ -114,7 +113,6 @@ async function runConnection(options: ConnectionOptions, version: WAVersion | un
   } finally {
     provider.ev.off("messages.upsert", upsert)
     provider.ev.off("message-receipt.update", receipts)
-    provider.ev.off("messages.update", refusals)
     await live
   }
   return { outcome, readyAt }
