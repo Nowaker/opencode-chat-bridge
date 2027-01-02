@@ -8,6 +8,7 @@ import { RelayError } from "../../src/relay/client"
 import type { InboundRequest, InboundResponse } from "../../src/relay/types"
 import type { DedicatedConfig, DeviceGroup } from "../../src/whatsapp/dedicated-config"
 import { DedicatedInbound } from "../../src/whatsapp/dedicated-inbound"
+import type { Picture } from "../../src/whatsapp/dedicated-pictures"
 import { DAY_MS, DeviceStore, WHICH } from "../../src/whatsapp/dedicated-store"
 import { anna, ben, cleo, deviceConfig, groupJid, notesJid } from "../support/whatsapp-device"
 
@@ -36,6 +37,9 @@ function device(group?: DeviceGroup, notes?: DedicatedConfig["notes"]) {
   const answers: (InboundResponse | RelayError)[] = []
   const acks: (RelayError | undefined)[] = []
   const statuses: string[] = []
+  const fetched: [string, unknown][] = []
+  const fetch = { outcome: { path: "/made/up.jpg", mimeType: "image/jpeg", bytes: 3, keptUntil: start + 7 * DAY_MS } as Picture | "too-big" | "failed" | "stop", until: Promise.resolve() }
+  let stopped = (): void => {}
   let idle = (): void => {}
   const inbound = new DedicatedInbound(deviceConfig(directory, { ...(group && { group }), ...(notes && { notes }) }), {
     store, now: () => now, status: (status) => statuses.push(status),
@@ -43,6 +47,15 @@ function device(group?: DeviceGroup, notes?: DedicatedConfig["notes"]) {
       now += ms
       await new Promise((resolve) => setImmediate(resolve))
       if (store.forRelay().length === 0) idle()
+    },
+    pictures: {
+      async fetch(eventId, source) {
+        fetched.push([eventId, source])
+        await fetch.until
+        if (fetch.outcome !== "stop") return fetch.outcome
+        stopped()
+        return "failed"
+      },
     },
     relay: {
       async inbound(request) {
@@ -60,17 +73,18 @@ function device(group?: DeviceGroup, notes?: DedicatedConfig["notes"]) {
     },
   })
   return {
-    calls, requests, answers, acks, statuses, inbound,
+    calls, requests, answers, acks, statuses, inbound, fetched, fetch,
     take(...messages: WAMessage[]): void { inbound.take({ type: "notify", messages }, owner) },
     /** What is waiting for the relay, without handing it over. */
     kept: () => store.forRelay().map(({ request }) => request),
     /** Hands over what there is, and stops. */
     async forward(): Promise<InboundRequest[]> {
       const stop = new AbortController()
+      stopped = () => stop.abort()
       const done = Promise.withResolvers<void>()
       idle = done.resolve
       const forwarding = inbound.forward(stop.signal)
-      while (store.forRelay().length > 0 || store.untold()) await new Promise((resolve) => setImmediate(resolve))
+      while (!stop.signal.aborted && (store.forRelay().length > 0 || store.untold())) await new Promise((resolve) => setImmediate(resolve))
       stop.abort()
       await forwarding
       return requests
@@ -350,6 +364,9 @@ describe("in a group", () => {
 
 describe("in the notes group", () => {
   const notes = { jid: notesJid }
+  const mediaKey = Buffer.alloc(32, 7)
+  const picture = { mimetype: "image/jpeg", mediaKey, url: "https://mmg.whatsapp.net/x", directPath: "/x", fileLength: 10 * 1024 * 1024 }
+  const source = { mimeType: "image/jpeg", mediaKey: mediaKey.toString("base64"), url: picture.url, directPath: "/x" }
   const note = (content: Content, { key, ...how }: How = {}): WAMessage => inGroup(content, { from: anna, ...how, key: { remoteJid: notesJid, ...key } })
   const own = { ...base, roomId: notesJid, sender: anna.jid }
 
@@ -357,8 +374,9 @@ describe("in the notes group", () => {
     ["a plain text", said("fix the clock\n\n1. first\n2. second"), "fix the clock\n\n1. first\n2. second"],
     ["a text with the trigger", said("!oc fix the clock"), "fix the clock"],
     ["nothing but the trigger", said("!oc"), "!oc"],
-    ["a picture", { imageMessage: {} }, "(picture; its content isn't passed on)"],
-    ["a picture with a caption", { imageMessage: { caption: "this one" } }, "this one\n(picture; its content isn't passed on)"],
+    ["a picture without its key", { imageMessage: {} }, "(picture; it couldn't be fetched)"],
+    ["a picture over 10 MB", { imageMessage: { ...picture, caption: "this one", fileLength: 10 * 1024 * 1024 + 1 } }, "this one\n(picture; it is larger than 10 MB, so it isn't passed on)"],
+    ["a picture of a kind nobody knows", { imageMessage: { ...picture, mimetype: "image/svg+xml" } }, "(file; its content isn't passed on)"],
     ["a voice message", { audioMessage: { ptt: true, seconds: 14 } }, "(voice message, 0:14; its content isn't passed on)"],
     ["a file", { documentMessage: {} }, "(file; its content isn't passed on)"],
     ["a text from somebody else", { extendedTextMessage: { text: "fix it", contextInfo: { isForwarded: true } } }, "(forwarded) fix it"],
@@ -372,6 +390,61 @@ describe("in the notes group", () => {
     const f = device(undefined, notes)
     f.take(note(content, { id: "NOTE-1" }))
     expect(f.kept()).toEqual([{ ...own, eventId: "NOTE-1", text }])
+  })
+
+  test("a picture is fetched before its note goes on, and the notes keep their order", async () => {
+    const f = device(undefined, notes)
+    f.take(note({ imageMessage: picture }, { id: "P1" }), note({ imageMessage: { ...picture, caption: "!oc like this", contextInfo: { isForwarded: true } } }, { id: "P2" }), note(said("same thought"), { id: "T" }))
+    await f.forward()
+    const file = { path: "/made/up.jpg", mimeType: "image/jpeg", bytes: 3, keptUntil: start + 7 * DAY_MS }
+    expect(f.requests).toEqual([
+      { ...own, eventId: "P1", text: "(picture)", picture: file }, { ...own, eventId: "P2", text: "(forwarded) like this", picture: file }, { ...own, eventId: "T", text: "same thought" },
+    ])
+    expect(f.fetched).toEqual([["P1", source], ["P2", source]])
+  })
+
+  test.each([
+    ["failed", "this one\n(picture; it couldn't be fetched)"], ["too-big", "this one\n(picture; it is larger than 10 MB, so it isn't passed on)"],
+  ] as const)("a picture that is %s goes on in words", async (outcome, text) => {
+    const f = device(undefined, notes)
+    f.fetch.outcome = outcome
+    f.take(note({ imageMessage: { ...picture, caption: "this one" } }, { id: "P" }))
+    await f.forward()
+    expect(f.requests).toEqual([{ ...own, eventId: "P", text }])
+  })
+
+  test("only its own chat waits for a picture", async () => {
+    const f = device(undefined, notes)
+    const arrives = Promise.withResolvers<void>()
+    f.fetch.until = arrives.promise
+    f.take(note({ imageMessage: picture }, { id: "P" }), note(said("same thought"), { id: "T" }), message(said("!oc hello"), { id: "PRIVATE" }))
+    const forwarded = f.forward()
+    while (f.requests.length === 0) await new Promise((resolve) => setImmediate(resolve))
+    expect(f.requests.map(({ eventId }) => eventId)).toEqual(["PRIVATE"])
+    arrives.resolve()
+    await forwarded
+    expect(f.requests.map(({ eventId }) => eventId)).toEqual(["PRIVATE", "P", "T"])
+  })
+
+  test("a stop while a picture is being fetched loses nothing: the next run fetches it", async () => {
+    const before = device(undefined, notes)
+    before.fetch.outcome = "stop"
+    before.take(note({ imageMessage: picture }, { id: "P" }))
+    await before.forward()
+    expect(before.requests).toEqual([])
+    store[Symbol.dispose]()
+    store = new DeviceStore(directory)
+    const after = device(undefined, notes)
+    await after.forward()
+    expect(after.requests).toMatchObject([{ eventId: "P", text: "(picture)", picture: { path: "/made/up.jpg" } }])
+  })
+
+  test("nowhere else is a picture fetched", async () => {
+    const f = device({ jid: groupJid, reads: "person" }, notes)
+    f.take(message({ imageMessage: { ...picture, caption: "!oc private" } }, { id: "A" }), inGroup({ imageMessage: { ...picture, caption: "!oc group" } }, { id: "B" }))
+    await f.forward()
+    expect(f.fetched).toEqual([])
+    expect(f.requests.map(({ text, picture }) => [text, picture])).toEqual([["private\n(picture; its content isn't passed on)", undefined], ["group\n(picture; its content isn't passed on)", undefined]])
   })
 
   test("a long one still fits, a Reply without the start of the earlier note and a forwarded one still marked", () => {

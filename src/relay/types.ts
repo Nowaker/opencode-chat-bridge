@@ -50,6 +50,12 @@ export interface InboundRequest {
    */
   reaction?: boolean
   /**
+   * WhatsApp's notes group: the picture that came with the message, saved by
+   * the connector on the machine the relay runs on and deleted at
+   * `keptUntil`, ms since the epoch.
+   */
+  picture?: { readonly path: string; readonly mimeType: string; readonly bytes: number; readonly keptUntil: number }
+  /**
    * The message this one edits (Matrix `m.replace`). The edit is relayed as
    * typed, under its own event id; activity time counts it as the original.
    */

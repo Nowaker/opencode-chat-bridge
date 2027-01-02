@@ -3,7 +3,7 @@
  * phones and the relay are local stand-ins; nothing here reaches the network.
  */
 import { expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_CONNECTION_CONFIG } from "baileys"
@@ -473,7 +473,7 @@ test("all that its owner writes in the notes group reaches their own device once
   await third.online()
   await relay.posts.first(({ eventId }) => eventId === "REPLY")
   expect(relay.posts.all).toEqual([
-    ["PLAIN", "The clock is slow.\n\n1. fix it"], ["TRIGGER", "and the lamp"], ["FORWARDED", "(forwarded) Buy now!"], ["PICTURE", "(picture; its content isn't passed on)"],
+    ["PLAIN", "The clock is slow.\n\n1. fix it"], ["TRIGGER", "and the lamp"], ["FORWARDED", "(forwarded) Buy now!"], ["PICTURE", "(picture; it couldn't be fetched)"],
     ["VOICE", "(voice message, 1:15; its content isn't passed on)"], ["REPLY", "good"],
   ].map(([eventId = "", text = ""]) => ({
     route: "whatsapp", eventId, roomId: notes.id, threadRootId: "", sender: number(anna), postedAt: expect.any(Number), text, implicit: false, ...(eventId === "REPLY" && { replyToEventId: id }),
@@ -489,6 +489,39 @@ test("all that its owner writes in the notes group reaches their own device once
   expect(await relay.settled.first((item) => item.outboxId === refused)).toMatchObject({ as: "nack", definite: true, refusalReason: "chat-unavailable" })
   expect([relay.posts.all.length, other.posts.all.length, setup.sent("anna").length]).toEqual([7, 0, 1])
   expect(whatsapp.phoneOf(cleo).read.all).toEqual([])
+}, 90_000)
+
+test("a picture in the notes group becomes a file of its owner's, also when the connector is killed on the way, and no other chat's is fetched", async () => {
+  const notes = { ...alone, subject: "My notes" }
+  await using setup = await linkedRoot([notes, both], both.subject, notes.subject)
+  const { whatsapp, relays: { anna: relay } } = setup
+  const first = await setup.connect("anna")
+  await first.online()
+  const hanging = new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(16)) } }))
+  whatsapp.answerPictures(async () => hanging)
+  await whatsapp.write(anna, notes, await whatsapp.picture(Buffer.from("the clock")), { id: "CLOCK" })
+  await whatsapp.fetched.first(() => true)
+  first.crash()
+  await first.exited
+  expect(relay.posts.all).toEqual([])
+
+  await whatsapp.write(anna, notes, { conversation: "same thought" }, { id: "TEXT" })
+  await whatsapp.write(anna, notes, await whatsapp.picture(Buffer.from("gone"), { caption: "and this" }), { id: "GONE" })
+  await whatsapp.write(ben, anna, await whatsapp.picture(Buffer.from("private"), { caption: "!oc what is this" }), { id: "PRIVATE" })
+  whatsapp.answerPictures((path) => path === "/v/picture-2" ? Promise.resolve(new Response(null, { status: 410 })) : undefined)
+  const second = await setup.connect("anna")
+  await relay.posts.first(({ eventId }) => eventId === "GONE")
+  expect(await relay.posts.first(({ eventId }) => eventId === "PRIVATE")).toMatchObject({ text: "what is this\n(picture; its content isn't passed on)" })
+  const path = join(setup.directory, "anna", "state", "pictures", "CLOCK.jpg")
+  expect(relay.posts.all.filter(({ roomId }) => roomId === notes.id).map(({ eventId, text, picture }) => ({ eventId, text, picture }))).toEqual([
+    { eventId: "CLOCK", text: "(picture)", picture: { path, mimeType: "image/jpeg", bytes: 9, keptUntil: expect.any(Number) } },
+    { eventId: "TEXT", text: "same thought", picture: undefined },
+    { eventId: "GONE", text: "and this\n(picture; it couldn't be fetched)", picture: undefined },
+  ])
+  expect([readFileSync(path, "utf8"), statSync(path).mode & 0o777]).toEqual(["the clock", 0o600])
+  expect(whatsapp.fetched.all).not.toContain("/v/picture-3")
+  await second.online()
+  expect(new Set([...first.status.all, ...second.status.all])).toEqual(new Set(["starting", "online"]))
 }, 90_000)
 
 test("a dropped connection and a failed request of the library's own cost nothing", async () => {

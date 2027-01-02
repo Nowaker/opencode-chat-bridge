@@ -429,13 +429,14 @@ something to create. The path is configuration, never a literal in source.
 - a reaction to a message this device sent;
 - the next message after a question, if exactly one question of the last 12 hours is open and nobody has written in that chat since, neither the person nor the owner on their own phone. What comes within five seconds of the question was already being typed and doesn't count as an answer. When it could answer several questions, the device asks the person to press Reply on the one they mean.
 
-A message that starts with `[AI] ` comes from the other device. It is never taken for a person's. Of a voice message, a picture or a file, only the kind, the length and the caption are passed on. A forwarded `!oc` is somebody else's text and is dropped. Everything that is dropped leaves no trace: no file, no log line, no count.
+A message that starts with `[AI] ` comes from the other device. It is never taken for a person's. Of a voice message, a picture or a file, only the kind, the length and the caption are passed on (pictures in the notes group are the exception, see below). A forwarded `!oc` is somebody else's text and is dropped. Everything that is dropped leaves no trace: no file, no log line, no count.
 
 A group can also belong to one person who is alone in it. Then their own device reads it, and only `!oc` and Replies count there.
 
 **The notes group.** A group one person is alone in, where they write notes for the AI. Their own device passes on every message of theirs, with or without `!oc`, and drops none without a word:
 
-- A voice message, a picture or a file becomes a short text in round brackets that says what it was, after the caption if it has one.
+- A picture of up to 10 MB is fetched from WhatsApp and saved as `pictures/<message id>` in the device's state folder, readable by its user only. The relay gets the path, the type, the size and when the file is deleted: after seven days, at the next start if the connector was off. The notes written after it wait for it, for up to 30 seconds. One that is larger or can't be fetched is said to be so in round brackets. No other chat's pictures are ever fetched.
+- A voice message, a file or anything else becomes a short text in round brackets that says what it was, after the caption if it has one.
 - A forwarded message begins with `(forwarded) `, also when it starts with `!oc` or is a forwarded AI message.
 - A Reply to an AI message goes on as one. A Reply to an earlier note begins with the start of that note, `(in reply to "...") `, because nobody else knows that note's id.
 - Reactions, edits and deletions are not notes, nor is an album apart from its pictures, which are a note each. Neither is a message the device sent there itself: it knows those by their id, and by `[AI] ` should its table be lost.

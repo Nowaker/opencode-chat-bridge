@@ -4,13 +4,14 @@
  * encrypted and decrypted on both sides, in groups and between two people. It serves one linked device for each account,
  * and keeps what a device has not confirmed until it is back.
  */
+import { createCipheriv, createHmac, randomBytes } from "node:crypto"
 import { mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   addTransactionCapability, aesDecryptCTR, aesDecryptGCM, aesEncryptCTR, aesEncryptGCM, Curve, decodeBinaryNode, DEFAULT_CONNECTION_CONFIG,
   derivePairingCodeKey, encodeBigEndian, encodeBinaryNode, encodeWAMessage, generateSignalPubKey, getAllBinaryNodeChildren, getBinaryNodeChild,
-  getBinaryNodeChildBuffer, getBinaryNodeChildren, hkdf, hmacSign, KEY_BUNDLE_TYPE, NOISE_MODE, NOISE_WA_HEADER, proto,
+  getBinaryNodeChildBuffer, getBinaryNodeChildren, getMediaKeys, hkdf, hmacSign, KEY_BUNDLE_TYPE, NOISE_MODE, NOISE_WA_HEADER, proto,
   S_WHATSAPP_NET, sha256, unpadRandomMax16, useMultiFileAuthState, WA_ADV_ACCOUNT_SIG_PREFIX, xmppPreKey, xmppSignedPreKey,
 } from "baileys"
 import type { AuthenticationState, BinaryNode, SignalRepositoryWithLIDStore, SocketConfig } from "baileys"
@@ -494,9 +495,20 @@ export async function fakeWhatsApp(people: readonly Person[], groups: readonly G
     return { tag: "message", attrs: { ...common, ...(byNumber ? { from: pn, sender_lid: lid } : { from: lid, sender_pn: pn }), ...own, ...more }, content }
   }
 
+  /** The encrypted pictures, by their path. */
+  const pictures = new Map<string, Uint8Array<ArrayBuffer>>()
+  const fetched = new Log<string>()
+  let answerPicture: (path: string) => Promise<Response> | undefined = () => undefined
+
   const server = Bun.serve<{ receive: (data: Buffer) => void; closed: () => void }>({
     port: 0, hostname: "127.0.0.1",
     fetch(request, self) {
+      const { pathname } = new URL(request.url)
+      if (pathname !== "/ws/chat") {
+        fetched.add(pathname)
+        const picture = pictures.get(pathname)
+        return answerPicture(pathname) ?? new Response(picture ?? null, { status: picture ? 200 : 404 })
+      }
       return self.upgrade(request, { data: { receive() {}, closed() {} } }) ? undefined : new Response(null, { status: 400 })
     },
     websocket: {
@@ -554,11 +566,24 @@ export async function fakeWhatsApp(people: readonly Person[], groups: readonly G
 
   type How = { readonly id: string; readonly withKey?: boolean; readonly byNumber?: boolean; readonly attrs?: Record<string, string> }
   return {
-    received, logins, failing,
+    received, logins, failing, fetched,
+    /** What a phone's message says of a picture it has just uploaded. */
+    async picture(content: Uint8Array, more: proto.Message.IImageMessage = {}): Promise<proto.IMessage> {
+      const mediaKey = randomBytes(32)
+      const { iv, cipherKey, macKey } = await getMediaKeys(mediaKey, "image")
+      if (!macKey) throw new Error("no key for the picture")
+      const cipher = createCipheriv("aes-256-cbc", cipherKey, iv)
+      const sealed = Buffer.concat([cipher.update(content), cipher.final()])
+      const directPath = `/v/picture-${pictures.size + 1}`
+      pictures.set(directPath, new Uint8Array(Buffer.concat([sealed, createHmac("sha256", macKey).update(iv).update(sealed).digest().subarray(0, 10)])))
+      return { imageMessage: { mimetype: "image/jpeg", mediaKey, directPath, url: `https://mmg.whatsapp.net${directPath}`, fileLength: content.length, ...more } }
+    },
+    /** Answer the request for a picture otherwise. */
+    answerPictures(rule: typeof answerPicture): void { answerPicture = rule },
     phoneOf: (person: Person): Phone => accountOf(person).phone,
     environment: {
       FAKE_WHATSAPP_URL: `ws://127.0.0.1:${server.port}/ws/chat`, FAKE_WHATSAPP_ROOT_KEY: Buffer.from(root.public).toString("hex"),
-      FAKE_WHATSAPP_REVISION: String(options.revision ?? 1_060_000_000),
+      FAKE_WHATSAPP_MEDIA: `http://127.0.0.1:${server.port}`, FAKE_WHATSAPP_REVISION: String(options.revision ?? 1_060_000_000),
     },
     /**
      * A person writes on their phone, to a group or to the other person. It reaches every linked device that can see the

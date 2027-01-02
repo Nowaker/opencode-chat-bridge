@@ -3,6 +3,8 @@ import { closeSync, constants } from "node:fs"
 import { join } from "node:path"
 import type { InboundRequest } from "../relay/types"
 import { openPrivateFile } from "./dedicated-config"
+import type { Picture } from "./dedicated-pictures"
+import type { PictureSource } from "./dedicated-scope"
 
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
@@ -54,6 +56,8 @@ export type InboxItem = {
   readonly request: InboundRequest | undefined
 }
 type InboxRow = Omit<InboxItem, "request"> & { readonly request: string | null }
+/** A picture of a message for the AI that is still to be fetched, and the message's text once it is or turns out too big. Until then the text says that it couldn't be. */
+export type AwaitedPicture = { readonly source: PictureSource; readonly fetched: string; readonly tooBig: string }
 export type Quoted = Pick<InboxItem, "eventId" | "participant" | "typed">
 
 const SENT_COLUMNS = "outbox_id AS outboxId, message_id AS messageId, state, told"
@@ -95,6 +99,7 @@ export class DeviceStore {
         request TEXT,
         done INTEGER NOT NULL DEFAULT 0
       )`)
+      this.database.run("CREATE TABLE IF NOT EXISTS pictures (event_id TEXT PRIMARY KEY NOT NULL, awaited TEXT NOT NULL)")
     } catch (error) {
       this.database.close()
       throw error
@@ -201,6 +206,24 @@ export class DeviceStore {
       [eventId, chat, participant, typed, postedAt, request ? JSON.stringify(request) : null]).changes === 1
   }
 
+  awaitPicture(eventId: string, picture: AwaitedPicture): void {
+    this.database.run("INSERT OR IGNORE INTO pictures (event_id, awaited) VALUES (?, ?)", [eventId, JSON.stringify(picture)])
+  }
+
+  awaitedPicture(eventId: string): AwaitedPicture | undefined {
+    const row = this.database.query<{ readonly awaited: string }, [string]>("SELECT awaited FROM pictures WHERE event_id = ?").get(eventId)
+    if (row) return JSON.parse(row.awaited)
+  }
+
+  /** What became of a message's picture. From here on the message can go to the relay. */
+  pictureOver({ eventId, request }: InboxItem, { fetched, tooBig }: AwaitedPicture, outcome: Picture | "too-big" | "failed"): void {
+    const changes = outcome === "failed" ? {} : outcome === "too-big" ? { text: tooBig } : { text: fetched, picture: outcome }
+    this.atomically(() => {
+      this.database.run("UPDATE inbox SET request = ? WHERE event_id = ?", [JSON.stringify({ ...request, ...changes }), eventId])
+      this.database.run("DELETE FROM pictures WHERE event_id = ?", [eventId])
+    })
+  }
+
   has(eventId: string): boolean {
     return this.database.query("SELECT 1 FROM inbox WHERE event_id = ?").get(eventId) !== null
   }
@@ -234,6 +257,7 @@ export class DeviceStore {
 
   /** An answer can come up to a day later and quotes the message then. After that, nothing needs its text. */
   forget(now: number): void {
+    this.database.run("DELETE FROM pictures WHERE event_id IN (SELECT event_id FROM inbox WHERE done = 1)")
     this.database.run("DELETE FROM inbox WHERE done = 1 AND posted_at < ?", [now - 2 * DAY_MS])
   }
 

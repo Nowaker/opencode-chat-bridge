@@ -80,6 +80,27 @@ function withheld(name: string, seconds?: unknown): string {
   return `(${name}${length}; its content isn't passed on)`
 }
 
+/** What is passed on as a picture, and the ending its file gets. WhatsApp sends nearly every one as a JPEG. */
+export const PICTURE_ENDINGS: Readonly<Record<string, string>> = {
+  "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/heic": "heic", "image/heif": "heif",
+}
+export const MAX_PICTURE_BYTES = 10 * 1024 * 1024
+/** Where WhatsApp has a picture, and the key only its message holds. */
+export type PictureSource = { readonly url?: string; readonly directPath?: string; readonly mediaKey: string; readonly mimeType: string }
+
+const PICTURE = "(picture)"
+const TOO_BIG = `(picture; it is larger than ${MAX_PICTURE_BYTES / 1024 / 1024} MB, so it isn't passed on)`
+
+/** A picture in the notes group: what to say of it as long as it isn't here, and where to fetch it. */
+function notedPicture({ mimetype, fileLength, mediaKey, url, directPath }: proto.Message.IImageMessage): { readonly other: string; readonly source?: PictureSource } {
+  const mimeType = mimetype?.split(";")[0]?.trim().toLowerCase() ?? ""
+  if (mimeType && !Object.hasOwn(PICTURE_ENDINGS, mimeType)) return { other: withheld("file") }
+  if (Number(fileLength ?? 0) > MAX_PICTURE_BYTES) return { other: TOO_BIG }
+  const other = "(picture; it couldn't be fetched)"
+  if (!mimeType || !mediaKey?.length || (!url && !directPath)) return { other }
+  return { other, source: { mimeType, mediaKey: Buffer.from(mediaKey).toString("base64"), ...(url && { url }), ...(directPath && { directPath }) } }
+}
+
 function written(message: WAMessage["message"]): Written | undefined {
   const content = normalizeMessageContent(message)
   const type = content && Object.keys(content).find((key): key is keyof Content => !NOT_CONTENT.has(key))
@@ -139,6 +160,8 @@ export type Observed =
     readonly forwarded: boolean
     /** `quoted`: what the other message said, as the writer's phone repeats it. */
     readonly reply: { readonly eventId: string; readonly toAi: boolean; readonly quoted: string } | undefined
+    /** Notes group only: a picture to fetch. `text` is what to say when that fails. */
+    readonly picture: { readonly source: PictureSource; readonly fetched: string; readonly tooBig: string } | undefined
   })
 
 function place({ key }: WAMessage, owner: Aliases, chats: DeviceChats): Place | undefined {
@@ -175,12 +198,15 @@ export function observe(message: WAMessage, owner: Aliases, chats: DeviceChats):
     return reaction.text && providerMessageId(target) ? { ...event, kind: "reaction", emoji: reaction.text, target } : undefined
   }
   const isNote = at.chat === chats.notes?.jid
+  const { albumMessage, imageMessage } = isNote ? normalizeMessageContent(message.message) ?? {} : {}
   // An album only announces its pictures, and each of them comes as a message of its own.
-  if (isNote && normalizeMessageContent(message.message)?.albumMessage) return
+  if (albumMessage) return
   // WhatsApp shows these on the phone only.
   const content = key.isViewOnce && !message.message ? { typed: "", other: withheld("view-once message"), context: undefined } : written(message.message)
   if (!content) return
-  const { typed, other, context } = content
+  const { typed, context } = content
+  const picture = imageMessage ? notedPicture(imageMessage) : undefined
+  const other = picture?.other ?? content.other
   const forwarded = context?.isForwarded === true
   // No AI message is sent as a forwarded one. In the notes group its owner can pass one on as a note.
   if (typed.startsWith(DEFAULT_AI_PREFIX) && !(forwarded && isNote)) return { ...event, kind: "ai" }
@@ -188,9 +214,10 @@ export function observe(message: WAMessage, owner: Aliases, chats: DeviceChats):
   const parent = context?.stanzaId && !context.remoteJid && providerMessageId(context.stanzaId) ? context.stanzaId : undefined
   const quoted = parent === undefined ? undefined : written(context?.quotedMessage)
   const command = /^!oc(?:\s|$)/iu.test(typed)
+  const textWith = (more: string): string => bounded([command ? typed.slice(3) : typed, more].map((part) => part.trim()).filter(Boolean).join("\n"))
   return {
-    ...event, kind: "message", typed: typed || other || "", command, forwarded,
-    text: bounded([command ? typed.slice(3) : typed, other ?? ""].map((part) => part.trim()).filter(Boolean).join("\n")),
+    ...event, kind: "message", typed: typed || (picture?.source ? PICTURE : other) || "", command, forwarded, text: textWith(other ?? ""),
+    picture: picture?.source && { source: picture.source, fetched: textWith("") || PICTURE, tooBig: textWith(TOO_BIG) },
     reply: parent === undefined ? undefined : { eventId: parent, toAi: quoted?.typed.startsWith(DEFAULT_AI_PREFIX) === true, quoted: quoted?.typed || quoted?.other || "" },
   }
 }

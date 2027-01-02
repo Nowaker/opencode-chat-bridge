@@ -33,9 +33,9 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
   process.umask(0o077)
   const config = loadDedicatedConfig(path)
   silenceDedicatedConsole()
-  const [{ lockDedicatedAuth, loadDedicatedAuth }, { runDedicatedConnection }, { DedicatedInbound }, { DedicatedOutbound, SendPause }, { dedicatedProvider, newestVersion }] = await Promise.all([
+  const [{ lockDedicatedAuth, loadDedicatedAuth }, { runDedicatedConnection }, { DedicatedInbound }, { DedicatedOutbound, SendPause }, { dedicatedProvider, newestVersion }, { Pictures }] = await Promise.all([
     import("../src/whatsapp/dedicated-auth"), import("../src/whatsapp/dedicated-connection"), import("../src/whatsapp/dedicated-inbound"),
-    import("../src/whatsapp/dedicated-outbound"), import("../src/whatsapp/dedicated-provider"),
+    import("../src/whatsapp/dedicated-outbound"), import("../src/whatsapp/dedicated-provider"), import("../src/whatsapp/dedicated-pictures"),
   ])
   using _authLock = lockDedicatedAuth(config.authDir)
   const auth = await loadDedicatedAuth(config)
@@ -48,7 +48,9 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
   using store = new DeviceStore(config.stateDir)
   const log = new SentLog(config.sentLog, config.account)
   const relay = new RelayClient(config.relaySocketPath)
-  const inbound = new DedicatedInbound(config, { store, relay, now: Date.now, pause: Bun.sleep, status })
+  const pictures = new Pictures(config.stateDir)
+  pictures.forget(Date.now())
+  const inbound = new DedicatedInbound(config, { store, relay, pictures, now: Date.now, pause: Bun.sleep, status })
   const pause = new SendPause()
   const wait = async (ms: number, signal: AbortSignal): Promise<void> => {
     // It rejects only when the connection ends, and then there is nothing to wait for.
@@ -62,6 +64,7 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
   process.on("SIGINT", requestStop)
   process.on("SIGTERM", requestStop)
   process.on("unhandledRejection", strayFailure)
+  const cleaning = setInterval(() => pictures.forget(Date.now()), 3_600_000)
   try {
     status("starting")
     // A stop or a refusal by WhatsApp ends both.
@@ -101,6 +104,7 @@ Exit status: 0 stopped; 1 operational failure, or another process holds the logi
       await forwarding
     }
   } finally {
+    clearInterval(cleaning)
     process.off("SIGINT", requestStop)
     process.off("SIGTERM", requestStop)
     process.off("unhandledRejection", strayFailure)

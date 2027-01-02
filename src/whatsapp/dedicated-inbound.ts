@@ -4,10 +4,11 @@ import type { RelayClient } from "../relay/client"
 import type { InboundRequest } from "../relay/types"
 import { groupOf } from "./dedicated-config"
 import type { DedicatedConfig } from "./dedicated-config"
+import type { Pictures } from "./dedicated-pictures"
 import { noteText, observe } from "./dedicated-scope"
 import type { Aliases, Observed } from "./dedicated-scope"
 import { DAY_MS, RESTRICTED_CODE, WHICH } from "./dedicated-store"
-import type { Asked, DeviceStore, SentRow } from "./dedicated-store"
+import type { Asked, AwaitedPicture, DeviceStore, InboxItem, SentRow } from "./dedicated-store"
 
 export type Upsert = BaileysEventMap["messages.upsert"]
 type InboundStatus = "relay-unreachable" | "inbound-expired" | "inbound-not-taken"
@@ -32,6 +33,7 @@ export class DedicatedInbound {
     private readonly dependencies: {
       readonly store: DeviceStore
       readonly relay: Pick<RelayClient, "inbound" | "ack">
+      readonly pictures: Pick<Pictures, "fetch">
       readonly now: () => number
       readonly pause: (ms: number) => Promise<void>
       readonly status: (status: InboundStatus) => void
@@ -104,12 +106,15 @@ export class DedicatedInbound {
   /** All that the owner writes in their notes group is for the AI, in whatever form. */
   private note(message: Message, keep: (typed: string, request: Pick<InboundRequest, "text" | "implicit" | "replyToEventId">) => void): void {
     const { store, now } = this.dependencies
-    const { chat, reply, typed } = message
+    const { chat, eventId, picture, reply, typed } = message
     const own = reply && store.sentAs(chat, reply.eventId)
     if (own && reply) store.learn(reply.eventId, "confirmed", now())
     const toAi = Boolean(own) || reply?.toAi === true
-    const text = noteText(message, toAi)
-    if (text) keep(typed, { text, implicit: false, ...(toAi && reply && { replyToEventId: reply.eventId }) })
+    const says = (text: string): string => noteText({ ...message, text }, toAi)
+    const text = says(message.text)
+    if (!text) return
+    keep(typed, { text, implicit: false, ...(toAi && reply && { replyToEventId: reply.eventId }) })
+    if (picture) store.awaitPicture(eventId, { source: picture.source, fetched: says(picture.fetched), tooBig: says(picture.tooBig) })
   }
 
   private answer({ chat, command, forwarded, reply, text, typed }: Message, asked: Asked,
@@ -136,12 +141,17 @@ export class DedicatedInbound {
     })
     /** Answers to a message the relay doesn't know yet. They hold no other one back. */
     const unknown = new Map<string, { readonly since: number; readonly again: number }>()
+    /** The chat whose picture is being fetched. What came after it there waits, and nothing else does. */
+    let fetching: string | undefined
+    let fetched: Promise<void> | undefined
+    let failure: { readonly error: unknown } | undefined
     let reachable = true
     while (!signal.aborted) {
+      if (failure) throw failure.error
       this.arrived = Promise.withResolvers()
       // The relay takes an answer only to a message it knows went out, so it hears that first.
       const untold = store.untold()
-      const item = untold ? undefined : store.forRelay().find(({ eventId }) => (unknown.get(eventId)?.again ?? 0) <= now())
+      const item = untold ? undefined : store.forRelay().find(({ chat, eventId }) => chat !== fetching && (unknown.get(eventId)?.again ?? 0) <= now())
       if (!untold && !item) {
         store.forget(now())
         await Promise.race([this.arrived.promise, stopped, ...(unknown.size > 0 ? [pause(5_000)] : [])])
@@ -152,9 +162,18 @@ export class DedicatedInbound {
         status("inbound-expired")
         continue
       }
+      const picture = item && store.awaitedPicture(item.eventId)
+      if (item && picture) {
+        fetching = item.chat
+        fetched = this.fetchPicture(item, picture, signal).catch((error: unknown) => { failure = { error } }).finally(() => {
+          fetching = undefined
+          this.arrived.resolve()
+        })
+        continue
+      }
       // Whether it got through is unknown after a stop. The next run offers it again, and the relay knows its id.
       const answer = await Promise.race([stopped, untold ? this.tell(untold) : item ? this.offer(item.request) : undefined])
-      if (answer === "stopped") return
+      if (answer === "stopped") break
       if (answer === "unreachable") {
         if (reachable) status("relay-unreachable")
         reachable = false
@@ -175,6 +194,14 @@ export class DedicatedInbound {
         status("inbound-not-taken")
       }
     }
+    await fetched
+  }
+
+  /** One that a stop interrupts is fetched by the next run. */
+  private async fetchPicture(item: InboxItem, picture: AwaitedPicture, signal: AbortSignal): Promise<void> {
+    const { store, pictures, now } = this.dependencies
+    const outcome = await pictures.fetch(item.eventId, picture.source, now(), signal)
+    if (!signal.aborted) store.pictureOver(item, picture, outcome)
   }
 
   private async tell({ outboxId, messageId }: SentRow): Promise<"told" | "unreachable"> {

@@ -4,7 +4,7 @@
  * a code readable by anyone else is a leak no later step can undo.
  */
 
-import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "fs"
+import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "fs"
 import { randomBytes } from "crypto"
 import { dirname } from "path"
 
@@ -27,11 +27,11 @@ export function readPrivateText(path: string): string {
 }
 
 /** Written whole and flushed, then renamed into place: a crash leaves the old file or the new one. */
-export function writePrivateText(path: string, text: string): void {
+export function writePrivateText(path: string, text: string | Uint8Array): void {
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
   try {
-    writeSync(fd, text)
+    writeFileSync(fd, text)
     fsyncSync(fd)
   } finally {
     closeSync(fd)
