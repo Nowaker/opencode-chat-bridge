@@ -12,7 +12,8 @@
  *   (encrypted, owners invited, outside the Space), and shared rooms (as
  *   lines, with their guests invited as well). Each carries its request
  *   id in its creation content, so after a crash the room already made is
- *   found and reported instead of a second one being created;
+ *   found and reported instead of a second one being created. Only a room the
+ *   bot made itself is taken for one;
  * - lists project rooms and the configured rooms in the Space;
  * - reports each owner's membership in every registry room, a guest's in
  *   their shared room, and the bot leaving one. A guest who was never in
@@ -57,6 +58,8 @@ export interface MatrixRoomsPort {
   createRoom(options: Record<string, unknown>): Promise<string>
   /** Null when the room has no such state event. */
   stateEvent(roomId: string, type: string, stateKey: string): Promise<Record<string, unknown> | null>
+  /** Who made the room, as the homeserver knows it and not as the room's content says. */
+  creator(roomId: string): Promise<string | null>
   sendState(roomId: string, type: string, stateKey: string, content: Record<string, unknown>): Promise<void>
   /** `{}` when the bot has none of that type. */
   accountData(type: string): Promise<Record<string, unknown>>
@@ -243,7 +246,8 @@ export class RoomSync {
   private registry: RoomsResponse | null = null
   private readonly allowed = new Set<string>()
   private readonly reported = new Map<string, OwnerMembership>()
-  private readonly stamps = new Map<string, string>()
+  /** The rooms that bear a request's stamp, which anybody can put into a room they make. */
+  private readonly stamps = new Map<string, string[]>()
   private readonly stampScanned = new Set<string>()
   private readonly children = new Set<string>()
   private directDone = ""
@@ -361,18 +365,26 @@ export class RoomSync {
     if (rateLimitMs(error) !== null) throw new RateLimited()
   }
 
-  /** The room made for `requestId` earlier, found by its stamp among the rooms the bot is in. */
+  private stamp(requestId: string, roomId: string): void {
+    this.stamps.set(requestId, [...(this.stamps.get(requestId) ?? []), roomId])
+    this.stampScanned.add(roomId)
+  }
+
+  /** The room the bot made for `requestId` earlier, found by its stamp among the rooms it is in. */
   private async stamped(requestId: string): Promise<string | undefined> {
-    const known = this.stamps.get(requestId)
-    if (known !== undefined) return known
-    for (const roomId of await this.options.matrix.joinedRooms()) {
+    const joined = await this.options.matrix.joinedRooms()
+    for (const roomId of joined) {
       if (this.stampScanned.has(roomId)) continue
       const create = await this.options.matrix.stateEvent(roomId, "m.room.create", "")
       this.stampScanned.add(roomId)
       const stamp = create?.[REQUEST_STAMP]
-      if (typeof stamp === "string") this.stamps.set(stamp, roomId)
+      if (typeof stamp === "string") this.stamp(stamp, roomId)
     }
-    return this.stamps.get(requestId)
+    for (const roomId of this.stamps.get(requestId) ?? []) {
+      // The homeserver says nothing of a room the bot has left.
+      if (joined.includes(roomId) && await this.options.matrix.creator(roomId) === this.options.botUserId) return roomId
+    }
+    return undefined
   }
 
   /** Creates (or finds) the room for one wanted request and reports it; true when the registry changed. */
@@ -383,8 +395,7 @@ export class RoomSync {
         const options = createOptions(want, registry, this.options.botUserId)
         if (options === null) return false
         roomId = await this.options.matrix.createRoom(options)
-        this.stamps.set(want.requestId, roomId)
-        this.stampScanned.add(roomId)
+        this.stamp(want.requestId, roomId)
         this.options.log(`[ROOMS] created ${want.kind} ${roomId} for ${want.requestId}`)
       }
       await this.options.relay.created(want.requestId, roomId)

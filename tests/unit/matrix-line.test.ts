@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
 import { MatrixConnector } from "../../connectors/matrix"
-import { RoomSync, type MatrixRoomsPort } from "../../connectors/matrix-rooms"
+import { REQUEST_STAMP, RoomSync, type MatrixRoomsPort } from "../../connectors/matrix-rooms"
 import type { SyncObserver } from "../../connectors/matrix-typing"
 import { RelayClient, RelayError } from "../../src/relay/client"
 import type { InboundRequest, InboundResponse, OutboxResponse, RoomsResponse, VoiceRequest } from "../../src/relay/types"
@@ -69,7 +69,7 @@ function setup() {
   }
   const nothing = async () => {}
   const port: MatrixRoomsPort = {
-    joinedRooms: async () => [], createRoom: async () => "", stateEvent: async () => ({ membership: "join" }), sendState: nothing,
+    joinedRooms: async () => [], createRoom: async () => "", stateEvent: async () => ({ membership: "join" }), creator: async () => BOT, sendState: nothing,
     accountData: async () => ({}), setAccountData: nothing, leave: nothing, notice: nothing, hierarchy: async () => [], join: nothing, invite: nothing,
   }
   const roomSync = new RoomSync({
@@ -630,6 +630,28 @@ describe("a room with guests", () => {
       await Promise.all([first, second])
       expect(taken.map(({ text }) => text)).toEqual(["before it", ...handed])
     }
+  })
+
+  test("who made a room is the sender of its creation event, never what its content says", async () => {
+    const { connector, matrix, relay } = setup()
+    const asked: string[] = []
+    Object.assign(matrix, {
+      getJoinedRooms: async () => ["!theirs:example.org", "!earlier:example.org"],
+      getRoomStateEvent: async () => ({ creator: BOT, [REQUEST_STAMP]: "shared:late" }),
+      getRoomState: async (roomId: string) => {
+        asked.push(roomId)
+        return [{ type: "m.room.name", sender: BOT }, { type: "m.room.create", sender: roomId === "!theirs:example.org" ? OWNER : BOT, content: { creator: BOT } }]
+      },
+    })
+    const reported: string[] = []
+    Object.assign(relay, {
+      rooms: async () => ({ owners: [], rooms: [], space: null, spaceChildren: [], wanted: [{ requestId: "shared:late", kind: "shared", name: "Late", topic: "", guests: [] }], named: false }),
+      roomCreated: async ({ roomId }: { roomId: string }) => { reported.push(roomId) },
+    })
+    const sync: RoomSync = Reflect.get(connector, "startRoomSync").call(connector, matrix, relay, BOT)
+    await sync.sync()
+    expect(asked).toEqual(["!theirs:example.org", "!earlier:example.org"])
+    expect(reported).toEqual(["!earlier:example.org"])
   })
 
   test("a guest cannot invite the bot", async () => {

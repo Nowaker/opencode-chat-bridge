@@ -963,6 +963,11 @@ export class MatrixConnector extends BaseConnector<RoomSession> {
           throw err
         }
       },
+      creator: async (roomId) => {
+        const state: unknown = await matrix.getRoomState(roomId)
+        const create: unknown = Array.isArray(state) ? state.find((event) => event?.type === "m.room.create") : undefined
+        return typeof create === "object" && create !== null && "sender" in create && typeof create.sender === "string" ? create.sender : null
+      },
       sendState: async (roomId, type, stateKey, content) => {
         await matrix.sendStateEvent(roomId, type, stateKey, content)
       },

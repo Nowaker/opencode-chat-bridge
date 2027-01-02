@@ -51,6 +51,11 @@ class FakeMatrix implements MatrixRoomsPort {
     this.setState(roomId, "m.room.create", "", typeof creation === "object" && creation !== null ? { ...creation } : {})
     return roomId
   }
+  /** Who made the rooms somebody else made; the bot made the others. */
+  makers = new Map<string, string>()
+  async creator(roomId: string): Promise<string | null> {
+    return this.makers.get(roomId) ?? BOT
+  }
   async stateEvent(roomId: string, type: string, stateKey: string): Promise<Record<string, unknown> | null> {
     return this.state.get(roomId)?.get(`${type}\u0000${stateKey}`) ?? null
   }
@@ -293,6 +298,49 @@ describe("creating rooms", () => {
     await sync.sync()
     expect(matrix.created).toEqual([])
     expect(relay.createdCalls).toEqual([{ requestId: "space", roomId: "!earlier:example.org" }])
+  })
+
+  test("a stamped room the bot has left since doesn't keep the wanted one from being made", async () => {
+    const { matrix, relay, sync } = setup()
+    matrix.joined.add("!left:example.org")
+    matrix.setState("!left:example.org", "m.room.create", "", { [REQUEST_STAMP]: "shared:family" })
+    matrix.creator = async (roomId) => {
+      if (!matrix.joined.has(roomId)) throw Object.assign(new Error("M_FORBIDDEN"), { statusCode: 403 })
+      return "@stranger:example.org"
+    }
+    relay.response = registry({ wanted: [{ requestId: "shared:family", kind: "shared", name: "Family", topic: "", guests: [GUEST] }] })
+    matrix.createErrors.push(new Error("not now"))
+    await sync.sync()
+    expect(relay.createdCalls).toEqual([])
+    await matrix.leave("!left:example.org")
+    await sync.sync()
+    expect(relay.createdCalls).toEqual([{ requestId: "shared:family", roomId: "!made1:example.org" }])
+  })
+
+  test("a stamp in a room somebody else made counts for nothing, whoever it names as the creator", async () => {
+    const { matrix, relay, sync } = setup()
+    const make = (roomId: string, maker: string) => {
+      matrix.joined.add(roomId)
+      matrix.makers.set(roomId, maker)
+      matrix.setState(roomId, "m.room.create", "", { [REQUEST_STAMP]: "shared:family", creator: BOT })
+    }
+    const wanted = [{ requestId: "shared:family", kind: "shared" as const, name: "Family", topic: "", guests: [GUEST] }]
+    make("!theirs:example.org", "@stranger:example.org")
+    make("!earlier:example.org", BOT)
+    relay.response = registry({ wanted })
+    await sync.sync()
+    expect(matrix.created).toEqual([])
+    expect(relay.createdCalls).toEqual([{ requestId: "shared:family", roomId: "!earlier:example.org" }])
+
+    const other = setup()
+    other.matrix.joined.add("!theirs:example.org")
+    other.matrix.makers.set("!theirs:example.org", OWNER)
+    other.matrix.setState("!theirs:example.org", "m.room.create", "", { [REQUEST_STAMP]: "shared:family" })
+    other.relay.response = registry({ wanted })
+    await other.sync.sync()
+    expect(other.matrix.created).toHaveLength(1)
+    expect(other.relay.createdCalls).toEqual([{ requestId: "shared:family", roomId: "!made1:example.org" }])
+    expect(other.matrix.invites.filter(({ roomId }) => roomId === "!theirs:example.org")).toEqual([])
   })
 
   test("a relay that cannot be read is said once, and nothing is done", async () => {
