@@ -1,19 +1,35 @@
-import { normalizeMessageContent, proto } from "baileys"
-import type { Contact, GroupMetadata, WAMessage } from "baileys"
-import { isRecord } from "../otp/guards"
+import type { BaileysEventMap, Contact, GroupMetadata, WAMessage } from "baileys"
+import type { InboundRequest } from "../relay/types"
 import { DEFAULT_AI_PREFIX, WHATSAPP_MAX_MESSAGE_LENGTH } from "../whatsapp-format"
 import { canonicalAccountJid } from "./dedicated-config"
-import type { DedicatedConfig, DeviceGroup } from "./dedicated-config"
+import type { DedicatedConfig, FamilyConfig } from "./dedicated-config"
 
-/** Every id one account goes by: its number and its LID. */
-export type Aliases = ReadonlySet<string>
-export type DeviceChats = Pick<DedicatedConfig, "personJid" | "personLid" | "group">
+export const REPLY_WINDOW_MS = 600_000
+const MAX_INBOUND_LENGTH = 32_000
+export type Upsert = BaileysEventMap["messages.upsert"]
 
-export function providerMessageId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+export type AiScope = Pick<DedicatedConfig, "ownerJid" | "aiGroupJid">
+export type BoundOwner = ReadonlySet<string>
+export type LiveScope = {
+  readonly route: AiScope
+  readonly owner: BoundOwner
+  readonly liveSince: number
 }
 
-function contactAliases(contact: Contact): Aliases | undefined {
+export type AiParent = {
+  readonly eventId: string
+  readonly groupJid: string
+  readonly participantJid: string
+  readonly postedAt: number
+  readonly replyBy: number
+  readonly quotedText: string
+}
+
+export function providerMessageId(value: unknown): value is string {
+  return typeof value === "string" && value === value.trim() && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+}
+
+function contactAliases(contact: Contact): BoundOwner | undefined {
   const primary = canonicalAccountJid(contact.id)
   const lid = canonicalAccountJid(contact.lid)
   const pn = canonicalAccountJid(contact.phoneNumber)
@@ -25,159 +41,96 @@ function contactAliases(contact: Contact): Aliases | undefined {
 }
 
 /** Alias authority comes only from bound socket identity, never the incoming stanza. */
-export function bindOwner(user: Contact | undefined, ownerJid: string): Aliases | undefined {
+export function bindOwner(user: Contact | undefined, ownerJid: string): BoundOwner | undefined {
   const aliases = user && contactAliases(user)
   return aliases?.has(ownerJid) ? aliases : undefined
 }
 
-export function personAliases({ personJid, personLid }: Pick<DeviceChats, "personJid" | "personLid">): Aliases {
-  return new Set([personJid, personLid])
+export function familyRosterMatches(metadata: GroupMetadata, family: FamilyConfig, owner: BoundOwner): boolean {
+  if (metadata.id !== family.groupJid || metadata.isCommunity || metadata.isCommunityAnnounce ||
+      metadata.size !== 2 || metadata.participants.length !== 2 || owner.has(family.memberJid)) return false
+  const aliases = metadata.participants.map(contactAliases)
+  const [left, right] = aliases
+  if (!left || !right || [...left].some((jid) => right.has(jid))) return false
+  const claimsOwner = (member: BoundOwner): boolean => [...member].some((jid) => owner.has(jid))
+  const isOwner = (member: BoundOwner): boolean => claimsOwner(member) &&
+    [...member].every((jid) => ![...owner].some((known) => known.split("@")[1] === jid.split("@")[1]) || owner.has(jid))
+  return (isOwner(left) && !claimsOwner(right) && right.has(family.memberJid)) ||
+    (isOwner(right) && !claimsOwner(left) && left.has(family.memberJid))
 }
 
-/**
- * Whether an ordinary group holds all of these accounts and nobody else. WhatsApp can list one account twice, under a
- * number that is no longer active and under its LID.
- */
-export function holdsExactly(metadata: GroupMetadata, accounts: readonly Aliases[]): boolean {
-  const { participants, size } = metadata
-  if (metadata.isCommunity || metadata.isCommunityAnnounce || (size ?? participants.length) > participants.length) return false
-  const found = participants.map((participant) => {
-    const aliases = contactAliases(participant)
-    return aliases && accounts.find((account) => [...aliases].every((jid) => account.has(jid)))
-  })
-  return !found.includes(undefined) && accounts.every((account) => found.includes(account))
+/** Every id the members of a group go by. */
+export function memberJids(metadata: GroupMetadata): ReadonlySet<string> {
+  return new Set(metadata.participants.flatMap((participant) => [...contactAliases(participant) ?? []]))
 }
 
-/** Who has to be in the group, and nobody else. */
-export function groupMembers({ reads }: DeviceGroup, owner: Aliases, person: Aliases): readonly Aliases[] {
-  return reads === "account" ? [owner] : [owner, person]
+/** The one member who is not the owner, by phone number where WhatsApp gives it. */
+export function otherMember(metadata: GroupMetadata, owner: BoundOwner): string | undefined {
+  const others = metadata.participants.filter((participant) => ![...contactAliases(participant) ?? []].some((jid) => owner.has(jid)))
+  const [other] = others
+  if (other && others.length === 1) return canonicalAccountJid(other.phoneNumber) ?? canonicalAccountJid(other.id)
 }
 
-type Content = NonNullable<ReturnType<typeof normalizeMessageContent>>
-const TYPES_WITHOUT_TEXT: Partial<Record<keyof Content, string>> = {
-  imageMessage: "picture", videoMessage: "video", ptvMessage: "video message", stickerMessage: "sticker", lottieStickerMessage: "sticker",
-  albumMessage: "album", documentMessage: "file", contactMessage: "contact", contactsArrayMessage: "contacts", locationMessage: "location",
-  liveLocationMessage: "live location", eventMessage: "event", pollCreationMessage: "poll", pollCreationMessageV2: "poll", pollCreationMessageV3: "poll",
-}
-/** What comes along with a message: the first one in a group, for example, brings its sender's key. */
+/** Baileys merges what came along with a post into it: the first post after linking, for one, brings its sender key. */
 const NOT_CONTENT = new Set(["messageContextInfo", "senderKeyDistributionMessage", "fastRatchetKeySenderKeyDistributionMessage"])
-/** What WhatsApp sends as a message and nobody wrote: an edit or deletion, a vote, a pin. */
-const NOT_WRITTEN = new Set<keyof Content>([
-  "protocolMessage", "reactionMessage", "encReactionMessage", "pollUpdateMessage", "pinInChatMessage", "keepInChatMessage",
-  "encEventResponseMessage", "secretEncryptedMessage", "call",
-])
 
-type Written = {
-  /** What the person typed, if anything, also below a picture. */
-  readonly typed: string
-  /** What came with it or in its place and isn't passed on. */
-  readonly other: string | undefined
-  readonly context: proto.IContextInfo | undefined
+function plainText(message: WAMessage["message"]): string | undefined {
+  if (!message) return
+  const contentKeys = Object.keys(message).filter((key) => !NOT_CONTENT.has(key))
+  if (contentKeys.length !== 1) return
+  // A group with disappearing messages wraps every post.
+  if (contentKeys[0] === "ephemeralMessage") return plainText(message.ephemeralMessage?.message)
+  if (contentKeys[0] === "conversation" && typeof message.conversation === "string") return message.conversation
+  if (contentKeys[0] !== "extendedTextMessage") return
+  // Only what the owner typed: a link preview's title and description come from the web page.
+  const extended = message.extendedTextMessage
+  if (!extended || typeof extended.text !== "string") return
+  const context = extended.contextInfo
+  if (context && (context.isForwarded || context.forwardingScore || context.quotedMessage || context.stanzaId ||
+      context.participant || context.remoteJid || context.externalAdReply || context.forwardedNewsletterMessageInfo)) return
+  return extended.text
 }
 
-function withheld(name: string, seconds?: unknown): string {
-  const length = typeof seconds === "number" && seconds > 0 ? `, ${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}` : ""
-  return `(${name}${length}; its content isn't passed on)`
+function postedMillis(timestamp: WAMessage["messageTimestamp"]): number | undefined {
+  const seconds = typeof timestamp === "number" ? timestamp : timestamp?.toNumber()
+  if (seconds !== undefined && Number.isSafeInteger(seconds * 1000) && Number.isInteger(seconds)) return seconds * 1000
 }
 
-function written(message: WAMessage["message"]): Written | undefined {
-  const content = normalizeMessageContent(message)
-  const type = content && Object.keys(content).find((key): key is keyof Content => !NOT_CONTENT.has(key))
-  if (!content || !type || NOT_WRITTEN.has(type)) return
-  if (type === "conversation") return { typed: content.conversation ?? "", other: undefined, context: undefined }
-  const body = content[type]
-  const context = isRecord(body) && isRecord(body.contextInfo) ? body.contextInfo as proto.IContextInfo : undefined
-  // Only what was typed: a link preview's title and description come from the web page.
-  if (type === "extendedTextMessage") return { typed: content.extendedTextMessage?.text ?? "", other: undefined, context }
-  const name = type === "audioMessage" ? (content.audioMessage?.ptt ? "voice message" : "audio") : TYPES_WITHOUT_TEXT[type] ?? "message of another kind"
-  const caption = isRecord(body) && typeof body.caption === "string" ? body.caption : ""
-  return { typed: caption, other: withheld(name, isRecord(body) ? body.seconds : undefined), context }
-}
+type AiCommand = { readonly inbound: InboundRequest; readonly parent: AiParent }
+type OwnerObservation = { readonly eventId: string; readonly command?: AiCommand }
 
-/** The relay refuses a text over 32,000 characters. The rest is for the note that this one was cut or forwarded. */
-const MAX_INBOUND_LENGTH = 31_900
-/** As JSON. The relay refuses a request over 64 KiB, and most scripts take two or three bytes a letter. */
-const MAX_INBOUND_BYTES = 60_000
-
-function bounded(text: string): string {
-  const clean = text.replaceAll("\0", "").trim()
-  const bytes = (value: string): number => Buffer.byteLength(JSON.stringify(value))
-  let kept = clean.slice(0, MAX_INBOUND_LENGTH)
-  while (bytes(kept) > MAX_INBOUND_BYTES) kept = kept.slice(0, Math.floor(kept.length * Math.min(0.95, MAX_INBOUND_BYTES / bytes(kept))))
-  return kept === clean ? clean : `${kept.replace(/[\uD800-\uDBFF]$/, "")}\n(cut here; the whole message has ${clean.length} characters)`
-}
-
-/** Who wrote where. `participant` is the id the writer had on the wire. */
-type Place = { readonly chat: string; readonly writer: "person" | "owner"; readonly participant: string }
-
-type Event = Place & { readonly eventId: string; readonly postedAt: number }
-export type Observed =
-  | (Event & { readonly kind: "unreadable" })
-  | (Event & { readonly kind: "reaction"; readonly emoji: string; readonly target: string })
-  /** Another device of this kind wrote it, on the person's or the owner's account. */
-  | (Event & { readonly kind: "ai" })
-  | (Event & {
-    readonly kind: "message"
-    readonly typed: string
-    /** What the AI gets, without the trigger. Empty when nothing is left. */
-    readonly text: string
-    readonly command: boolean
-    readonly forwarded: boolean
-    readonly reply: { readonly eventId: string; readonly toAi: boolean } | undefined
-  })
-
-function place({ key }: WAMessage, owner: Aliases, { personJid, personLid, group }: DeviceChats): Place | undefined {
-  const person = personAliases({ personJid, personLid })
-  const remote = canonicalAccountJid(key.remoteJid)
-  if (remote && person.has(remote)) {
-    if (key.fromMe) return { chat: personJid, writer: "owner", participant: personJid }
-    // The server names the sender's other id too. One that isn't the person's makes the sender somebody else.
-    const alternative = canonicalAccountJid(key.remoteJidAlt)
-    if (key.remoteJidAlt && (!alternative || !person.has(alternative))) return
-    return { chat: personJid, writer: "person", participant: remote }
-  }
-  if (!group || key.remoteJid !== group.jid) return
-  const participant = canonicalAccountJid(key.participant)
-  const known = [owner, person].find((account) => participant && account.has(participant))
+export function observeLiveOwner(
+  message: WAMessage,
+  scope: LiveScope,
+  now: number,
+): OwnerObservation | undefined {
+  const { key } = message
+  const { aiGroupJid, ownerJid } = scope.route
+  if (key.remoteJid !== aiGroupJid || key.fromMe !== true || !providerMessageId(key.id)) return
+  const participantJid = canonicalAccountJid(key.participant)
   const alternative = canonicalAccountJid(key.participantAlt)
-  if (!participant || !known || (known === owner) !== (key.fromMe === true) || (key.participantAlt && (!alternative || !known.has(alternative)))) return
-  return { chat: group.jid, writer: known === owner ? "owner" : "person", participant }
-}
-
-/** What a message is, if it was written in one of this device's chats by one of the two people. Anything else is nothing. */
-export function observe(message: WAMessage, owner: Aliases, chats: DeviceChats): Observed | undefined {
-  const { key, messageTimestamp } = message
-  const at = place(message, owner, chats)
-  const seconds = typeof messageTimestamp === "number" ? messageTimestamp : messageTimestamp?.toNumber()
-  if (!at || !providerMessageId(key.id) || seconds === undefined || !Number.isSafeInteger(seconds) || seconds <= 0) return
-  const event = { ...at, eventId: key.id, postedAt: seconds * 1_000 }
-  if (message.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT) return { ...event, kind: "unreadable" }
-  const reaction = normalizeMessageContent(message.message)?.reactionMessage
-  if (reaction) {
-    const target = reaction.key?.id
-    return reaction.text && providerMessageId(target) ? { ...event, kind: "reaction", emoji: reaction.text, target } : undefined
-  }
-  // WhatsApp shows these on the phone only.
-  const content = key.isViewOnce && !message.message ? { typed: "", other: withheld("view-once message"), context: undefined } : written(message.message)
-  if (!content) return
-  const { typed, other, context } = content
-  if (typed.startsWith(DEFAULT_AI_PREFIX)) return { ...event, kind: "ai" }
-  // A reply from elsewhere, for one to somebody's status, names the chat its parent is in.
-  const parent = context?.stanzaId && !context.remoteJid && providerMessageId(context.stanzaId) ? context.stanzaId : undefined
-  const command = /^!oc(?:\s|$)/iu.test(typed)
+  if (!participantJid || !scope.owner.has(participantJid) || (key.participantAlt != null && (!alternative || !scope.owner.has(alternative)))) return
+  const postedAt = postedMillis(message.messageTimestamp)
+  if (postedAt === undefined || postedAt < scope.liveSince || postedAt > now || now - postedAt >= REPLY_WINDOW_MS) return
+  const quotedText = plainText(message.message)
+  const eventId = key.id
+  if (!quotedText || quotedText.trimStart().startsWith(DEFAULT_AI_PREFIX) || !/^!oc\s/u.test(quotedText)) return { eventId }
+  const text = quotedText.slice(3).trim()
+  if (!text || text.length > MAX_INBOUND_LENGTH || text.includes("\0")) return { eventId }
+  const replyBy = postedAt + REPLY_WINDOW_MS
   return {
-    ...event, kind: "message", typed: typed || other || "", command, forwarded: context?.isForwarded === true,
-    text: bounded([command ? typed.slice(3) : typed, other ?? ""].map((part) => part.trim()).filter(Boolean).join("\n")),
-    reply: parent === undefined ? undefined : { eventId: parent, toAi: written(context?.quotedMessage)?.typed.startsWith(DEFAULT_AI_PREFIX) === true },
+    eventId,
+    command: {
+      inbound: { route: "whatsapp", eventId, roomId: aiGroupJid, threadRootId: "", sender: ownerJid, postedAt, text, implicit: false, replyBy },
+      parent: Object.freeze({ eventId, groupJid: aiGroupJid, participantJid, postedAt, replyBy, quotedText }),
+    },
   }
 }
-
-export const AI_MESSAGE_BODY_LIMIT = WHATSAPP_MAX_MESSAGE_LENGTH - DEFAULT_AI_PREFIX.length
 
 export function oneAiMessage(value: string): string | undefined {
   const normalized = value.trim()
   const content = normalized.startsWith(DEFAULT_AI_PREFIX) ? normalized.slice(DEFAULT_AI_PREFIX.length).trimStart() : normalized
   if (!content || content === DEFAULT_AI_PREFIX.trim() || content.includes("\0")) return
-  const body = content.slice(0, AI_MESSAGE_BODY_LIMIT).replace(/[\uD800-\uDBFF]$/, "")
+  const body = content.slice(0, WHATSAPP_MAX_MESSAGE_LENGTH - DEFAULT_AI_PREFIX.length).replace(/[\uD800-\uDBFF]$/, "")
   if (body) return `${DEFAULT_AI_PREFIX}${body}`
 }

@@ -1,48 +1,51 @@
 import { expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { Boom } from "@hapi/boom"
-import { addTransactionCapability, DisconnectReason, initAuthCreds, makeEventBuffer, unpadRandomMax16 } from "baileys"
-import type { BinaryNode, GroupMetadata, MiscMessageGenerationOptions, proto, SignalDataSet, WAVersion } from "baileys"
+import { DisconnectReason, initAuthCreds, makeEventBuffer } from "baileys"
+import type { BinaryNode, GroupMetadata, proto, SignalDataSet, WAVersion } from "baileys"
 import pino from "pino"
 import { DedicatedRefusal } from "../../src/whatsapp/dedicated-config"
-import type { DeviceGroup } from "../../src/whatsapp/dedicated-config"
 import { runDedicatedConnection } from "../../src/whatsapp/dedicated-connection"
-import { dedicatedProvider } from "../../src/whatsapp/dedicated-provider"
-import type { OpenWire, Outgoing } from "../../src/whatsapp/dedicated-provider"
-import { anna, ben, cleo, groupJid, noMessages } from "../support/whatsapp-device"
+import { dedicatedProvider, ProviderSendError } from "../../src/whatsapp/dedicated-provider"
+import type { OpenWire } from "../../src/whatsapp/dedicated-provider"
+import { FamilyNotificationNotSubmitted } from "../../src/whatsapp/family-notify"
 
+const ownerJid = "15550001111@s.whatsapp.net"
+const lid = "19991110000@lid"
+const memberJid = "15550001112@s.whatsapp.net"
+const aiGroupJid = "12000000001@g.us"
+const family = { groupJid: "12000000002@g.us", memberJid, socketPath: "/fake/family.sock" }
 const version: WAVersion = [2, 3000, 1]
-const both: GroupMetadata = { id: groupJid, owner: undefined, subject: "Synthetic", size: 2, participants: [
-  { id: anna.lid, phoneNumber: anna.jid }, { id: ben.lid, phoneNumber: ben.jid },
+const config = { ownerJid, aiGroupJid, family, authDir: "/fake/whatsapp-linked-auth", stateDir: "/fake/state", relaySocketPath: "/fake/relay.sock" }
+const roster: GroupMetadata = { id: family.groupJid, owner: undefined, subject: "Synthetic", size: 2, participants: [
+  { id: lid, phoneNumber: ownerJid }, { id: "19991110001@lid", phoneNumber: memberJid },
 ] }
-const never = new AbortController().signal
 
-/** Baileys as far as a send goes: what it asks first, when it shows the message to the hook, and when a frame leaves. */
-function fakeWire(group: DeviceGroup = { jid: groupJid, reads: "person" }) {
-  const writes: { jid: string; body: unknown; members: string[] }[] = []
-  const quotes: MiscMessageGenerationOptions["quoted"][] = []
-  const commits: string[] = []
+function fakeWire() {
+  const writes: { jid: string; body: unknown; recipients: string[] }[] = []
   const ev = makeEventBuffer(pino({ level: "silent" }))
   const creds = initAuthCreds()
   let socketState: "open" | "closing" | "closed" = "open"
   const ws = new class extends EventEmitter {
     get isClosed(): boolean { return socketState === "closed" }
   }()
-  creds.me = { id: anna.jid.replace("@", ":2@"), lid: anna.lid }
+  creds.me = { id: "15550001111:2@s.whatsapp.net", lid }
   const stored: SignalDataSet[] = []
   let writable = true
   const auth = {
     state: { creds, keys: { get: () => ({}), set: async (data: SignalDataSet) => { if (writable) stored.push(data); else throw new Error("disk full") } } },
     saveCreds: async () => {},
   }
-  let metadata = both
-  let lid: string | undefined = ben.lid
-  let answer = (id: string, to: string): BinaryNode | undefined => ({ tag: "ack", attrs: { id, class: "message", from: to } })
-  const hooks = { lookUp: (): void => {}, encrypt: (): void => {}, write: (): void => {}, written: async (_id: string): Promise<void> => {} }
-  const answers = new Map<string, (node: BinaryNode | undefined) => void>()
+  let metadata = roster
+  let acknowledge = true
+  let beforeEncrypt = (): void => {}
+  let beforeWrite = (): void => {}
+  let afterWrite = (_id: string): void => {}
+  const acks = new Map<string, (node: BinaryNode | undefined) => void>()
+  let reads = 0
   let socketOptions: Parameters<OpenWire>[0] | undefined
   const openWire: OpenWire = (options) => ({
-    ev, ws, authState: auth.state, messageMutex: noMessages, registerSocketEndHandler() {},
+    ev, ws, authState: auth.state,
     async end(error) {
       if (socketState !== "open") return
       socketState = "closing"
@@ -50,222 +53,126 @@ function fakeWire(group: DeviceGroup = { jid: groupJid, reads: "person" }) {
       socketState = "closed"
       ws.emit("close")
       ev.emit("connection.update", { connection: "close", lastDisconnect: { error, date: new Date(0) } })
-      for (const resolve of answers.values()) resolve(undefined)
-      answers.clear()
+      for (const resolve of acks.values()) resolve(undefined)
+      acks.clear()
     },
     async groupFetchAllParticipating() { throw new Error("unexpected group list") },
     async sendPresenceUpdate() { throw new Error("unexpected presence") },
     async groupMetadata(jid) {
-      if (jid !== groupJid) throw new Error("unexpected metadata lookup")
+      if (jid !== family.groupJid) throw new Error("unexpected metadata lookup")
+      ++reads
       return metadata
     },
-    async executeUSyncQuery({ users }) {
-      if (users.length !== 1 || users[0]?.id !== ben.jid) throw new Error("unexpected lookup")
-      return { list: lid ? [{ id: ben.jid, lid }] : [], sideList: [] }
-    },
-    waitForMessage(id) { return new Promise((resolve) => answers.set(id, resolve)) },
+    waitForMessage(id) { return new Promise((resolve) => acks.set(id, resolve)) },
     async sendMessage(jid, body, sendOptions) {
       const id = sendOptions?.messageId
       if (!id) throw new Error("missing message ID")
-      const inGroup = jid.endsWith("@g.us")
-      const targets = inGroup ? await options.cachedGroupMetadata?.(jid) : undefined
-      const message: proto.IMessage = "text" in body ? { conversation: body.text } : {}
-      // A private message is shown to the hook before its devices are looked up, and again for each account it is encrypted for.
-      if (!inGroup) await options.patchMessageBeforeSending?.(message, [jid])
-      hooks.lookUp()
-      const shown = inGroup ? [message] : [{ deviceSentMessage: { destinationJid: jid, message } }, message]
-      const [refusal] = (await Promise.allSettled(shown.map(async (copy) => options.patchMessageBeforeSending?.(copy)))).filter(({ status }) => status === "rejected")
-      if (refusal) throw new Error("the hook refused")
-      hooks.encrypt()
+      const targets = await options.cachedGroupMetadata?.(jid)
+      beforeEncrypt()
+      const envelope: proto.IMessage = "text" in body ? { conversation: body.text } : {}
+      await options.patchMessageBeforeSending?.(envelope)
       // The first message to a group is followed by the group key, through the same hook.
-      if (inGroup) await options.patchMessageBeforeSending?.({ senderKeyDistributionMessage: { groupId: jid } })
-      hooks.write()
+      await options.patchMessageBeforeSending?.({ senderKeyDistributionMessage: { groupId: jid } })
+      beforeWrite()
       if (socketState !== "open") throw new Error("socket not open")
-      writes.push({ jid, body, members: targets?.participants.map(({ id: target }) => target) ?? [] })
-      quotes.push(sendOptions.quoted)
-      await hooks.written(id)
-      answers.get(id)?.(socketState === "open" ? answer(id, jid) : undefined)
-      answers.delete(id)
+      writes.push({ jid, body, recipients: targets?.participants.map(({ id: target }) => target) ?? [] })
+      afterWrite(id)
+      acks.get(id)?.(acknowledge && socketState === "open" ? { tag: "ack", attrs: { id, class: "message", from: jid } } : undefined)
+      acks.delete(id)
       return { key: { id, remoteJid: jid } }
     },
   })
-  const provider = dedicatedProvider({ ownerJid: anna.jid, chats: { personJid: ben.jid, personLid: ben.lid, group } }, auth, (options) => openWire(socketOptions = options))(version)
-  return {
-    ev, ws, provider, writes, quotes, commits, stored, hooks, failWrites() { writable = false }, options: () => socketOptions,
-    setMembers(value: GroupMetadata) { metadata = value }, setLid(value: string | undefined) { lid = value },
-    answerWith(rule: typeof answer) { answer = rule },
-    send(chat: string = ben.jid, more: Partial<Outgoing> = {}, signal = never) {
-      return provider.send({ chat, text: "[AI] hello", quoted: undefined, commit: (id) => { commits.push(id) }, ...more }, signal)
-    },
+  const provider = dedicatedProvider(config, auth, (options) => openWire(socketOptions = options))(version)
+  return { ev, provider, writes, stored, failWrites() { writable = false }, options: () => socketOptions, reads: () => reads, setRoster(value: GroupMetadata) { metadata = value }, loseAck() { acknowledge = false },
+    onPrepare(callback: () => void) { beforeEncrypt = callback },
+    onBeforeWrite(callback: () => void) { beforeWrite = callback },
+    onAfterWrite(callback: (id: string) => void) { afterWrite = callback },
   }
 }
 
-test("a message goes to the person, without a preview, and its id is known before it leaves", async () => {
+test("family encrypts a marked message only to the exact freshly validated roster", async () => {
   const fake = fakeWire()
-  fake.hooks.write = () => expect(fake.commits).toHaveLength(fake.writes.length + 1)
-  expect(await fake.send()).toEqual({ kind: "confirmed" })
-  expect(await fake.send(groupJid, { quoted: { eventId: "PARENT", participant: ben.lid, typed: "!oc hello" } })).toEqual({ kind: "confirmed" })
-  expect(fake.writes).toEqual([
-    { jid: ben.jid, body: { text: "[AI] hello", linkPreview: null }, members: [] },
-    { jid: groupJid, body: { text: "[AI] hello", linkPreview: null }, members: [anna.lid, ben.lid] },
-  ])
-  expect(fake.quotes).toEqual([undefined, { key: { remoteJid: groupJid, id: "PARENT", participant: ben.lid, fromMe: false }, message: { conversation: "!oc hello" } }])
-  expect(fake.commits).toHaveLength(2)
+  const signal = new AbortController().signal
+  const id = await fake.provider.sendFamily("notice", signal)
+  expect(id).toMatch(/^[A-Za-z0-9_-]+$/)
+  expect(fake.writes).toEqual([{ jid: family.groupJid, body: { text: "[AI] notice", linkPreview: null }, recipients: [lid, "19991110001@lid"] }])
+  fake.setRoster({ ...roster, size: 3, participants: [...roster.participants, { id: "19991110002@lid" }] })
+  const refusal: unknown = await fake.provider.sendFamily("second", signal).catch((error: unknown) => error)
+  expect(refusal).toBeInstanceOf(FamilyNotificationNotSubmitted)
+  expect(fake.reads()).toBe(2)
+  expect(fake.writes).toHaveLength(1)
 })
 
-test("no other chat can be a target", async () => {
+const invalidRosters: GroupMetadata[] = [
+  { ...roster, id: aiGroupJid },
+  { ...roster, participants: [{ id: lid, phoneNumber: memberJid }, { id: ownerJid }] },
+  { ...roster, participants: [{ id: lid, phoneNumber: ownerJid }, { id: "15550001112@lid" }] },
+]
+test.each(invalidRosters)("refuses family group or identity substitution", async (metadata) => {
   const fake = fakeWire()
-  for (const chat of [cleo.jid, ben.lid, anna.jid, "12000000009@g.us", "status@broadcast"]) expect(await fake.send(chat)).toEqual({ kind: "not-sent" })
-  expect([fake.writes, fake.commits]).toEqual([[], []])
-})
-
-test("the person's number is looked up before each message: nothing goes to whoever has it now", async () => {
-  const fake = fakeWire()
-  fake.setLid(cleo.lid)
-  expect(await fake.send()).toMatchObject({ kind: "unavailable" })
-  fake.setLid(undefined)
-  expect(await fake.send()).toEqual({ kind: "unconfirmed" })
-  expect([fake.writes, fake.commits]).toEqual([[], []])
-})
-
-test.each([
-  ["a third member", { ...both, size: 3, participants: [...both.participants, { id: cleo.lid }] }],
-  ["a member the list leaves out", { ...both, size: 3 }],
-  ["only one of them", { ...both, size: 1, participants: both.participants.slice(0, 1) }],
-  ["another group", { ...both, id: "12000000009@g.us" }],
-  ["the numbers swapped", { ...both, participants: [{ id: anna.lid, phoneNumber: ben.jid }, { id: anna.jid }] }],
-  ["the same digits as a LID", { ...both, participants: [{ id: anna.lid, phoneNumber: anna.jid }, { id: "15550002222@lid" }] }],
-  ["a community", { ...both, isCommunity: true }],
-] satisfies [string, GroupMetadata][])("the group is looked up before each message: nothing goes to %s", async (_name, metadata) => {
-  const fake = fakeWire()
-  fake.setMembers(metadata)
-  expect(await fake.send(groupJid)).toMatchObject({ kind: "unavailable" })
-  expect([fake.writes, fake.commits]).toEqual([[], []])
-})
-
-test("a group its owner is alone in takes nobody else, and one account listed twice is one person", async () => {
-  const fake = fakeWire({ jid: groupJid, reads: "account" })
-  expect(await fake.send(groupJid)).toMatchObject({ kind: "unavailable" })
-  fake.setMembers({ ...both, participants: [{ id: anna.jid }, { id: anna.lid }] })
-  expect(await fake.send(groupJid)).toEqual({ kind: "confirmed" })
-})
-
-test("an answer under either of the person's ids counts, and so does a phone's receipt", async () => {
-  const fake = fakeWire()
-  const answers: [BinaryNode | undefined, string][] = [
-    [{ tag: "ack", attrs: { class: "message", from: ben.lid } }, "confirmed"],
-    [{ tag: "receipt", attrs: { from: ben.lid } }, "confirmed"],
-    [{ tag: "ack", attrs: { class: "message", from: cleo.jid } }, "uncertain"],
-    [{ tag: "ack", attrs: { class: "receipt", from: ben.jid } }, "uncertain"],
-    [undefined, "uncertain"],
-  ]
-  for (const [node, kind] of answers) {
-    fake.answerWith(() => node)
-    expect(await fake.send()).toEqual({ kind } as never)
-  }
-  fake.answerWith((id, from) => ({ tag: "ack", attrs: { id, class: "message", from, error: "463" } }))
-  expect(await fake.send()).toEqual({ kind: "refused", code: 463 })
-})
-
-test.each([
-  { at: "lookUp", chat: ben.jid, kind: "not-sent" },
-  { at: "lookUp", chat: groupJid, kind: "not-sent" },
-  { at: "encrypt", chat: ben.jid, kind: "uncertain" },
-  { at: "write", chat: groupJid, kind: "uncertain" },
-] as const)("a failure at $at leaves a message to $chat $kind", async ({ at, chat, kind }) => {
-  const fake = fakeWire()
-  fake.hooks[at] = () => { throw new Error("line down") }
-  expect(await fake.send(chat)).toEqual({ kind })
-  expect(fake.commits).toHaveLength(kind === "uncertain" ? 1 : 0)
+  fake.setRoster(metadata)
+  const refusal: unknown = await fake.provider.sendFamily("notice", new AbortController().signal).catch((error: unknown) => error)
+  expect(refusal).toBeInstanceOf(FamilyNotificationNotSubmitted)
   expect(fake.writes).toEqual([])
 })
 
-test("nothing leaves when its id can't be written down, or once the connector is stopping", async () => {
+test("a socket write without a server acknowledgement is uncertain and is not retried", async () => {
   const fake = fakeWire()
-  let tries = 0
-  expect(await fake.send(ben.jid, { commit: () => { tries++; throw new Error("disk full") } })).toEqual({ kind: "not-sent" })
-  expect(tries).toBe(1)
-  const stop = new AbortController()
-  fake.hooks.lookUp = () => stop.abort()
-  expect(await fake.send(ben.jid, {}, stop.signal)).toEqual({ kind: "not-sent" })
-  expect(await fake.send(ben.jid, {}, stop.signal)).toEqual({ kind: "not-sent" })
-  expect([fake.writes, fake.commits]).toEqual([[], []])
+  fake.loseAck()
+  const failure: unknown = await fake.provider.sendFamily("notice", new AbortController().signal).catch((error: unknown) => error)
+  expect(failure).toBeInstanceOf(ProviderSendError)
+  expect(fake.writes).toHaveLength(1)
 })
 
-test("what WhatsApp says too late is passed on, but not what the send itself waits for", async () => {
+test.each([
+  { at: "onPrepare", result: "refused", writes: 0 },
+  { at: "onBeforeWrite", result: "uncertain", writes: 0 },
+  { at: "onAfterWrite", result: "uncertain", writes: 1 },
+] as const)("fences parent cancellation at $at without claiming to retract a frame", async ({ at, result, writes }) => {
   const fake = fakeWire()
-  const late: [string, number | undefined][] = []
-  fake.provider.onLateAnswer((id, code) => late.push([id, code]))
-  const ack = (id: string, more = {}): void => { fake.ws.emit("CB:ack,class:message", { tag: "ack", attrs: { id, class: "message", ...more } }) }
-  fake.hooks.written = async (id) => ack(id)
-  await fake.send()
-  expect(late).toEqual([])
-  ack("EARLIER")
-  ack("REFUSED", { error: "463" })
-  expect(late).toEqual([["EARLIER", undefined], ["REFUSED", 463]])
+  const validity = new AbortController()
+  fake[at](() => validity.abort())
+  const now = Date.now()
+  const disposition = await fake.provider.sendReply({ eventId: "PARENT", groupJid: aiGroupJid, participantJid: lid, postedAt: now,
+    replyBy: now + 600_000, quotedText: "!oc test" }, "[AI] no", validity.signal)
+  expect(disposition).toEqual({ kind: result })
+  expect(fake.writes).toHaveLength(writes)
 })
 
-test("a stop waits for the answer to a message that is out", async () => {
-  const fake = fakeWire()
-  const stop = new AbortController()
-  let closing: Promise<void> | undefined
-  fake.hooks.written = async () => {
-    stop.abort()
-    closing = fake.provider.close()
-    await new Promise((resolve) => setImmediate(resolve))
-  }
-  expect(await fake.send(ben.jid, {}, stop.signal)).toEqual({ kind: "confirmed" })
-  await closing
-})
+const parentPost = () => ({ eventId: "PARENT", groupJid: aiGroupJid, participantJid: lid, postedAt: Date.now(), replyBy: Date.now() + 600_000, quotedText: "!oc test" })
 
-test("one message at a time, and one that failed does not keep the next from going out", async () => {
+test("a reply waits for the note being sent instead of being refused", async () => {
   const fake = fakeWire()
-  fake.setLid(undefined)
-  expect(await Promise.all([fake.send(), fake.send(groupJid), fake.send(groupJid)])).toEqual([{ kind: "unconfirmed" }, { kind: "confirmed" }, { kind: "confirmed" }])
+  const signal = new AbortController().signal
+  const [, reply] = await Promise.all([fake.provider.sendFamily("notice", signal), fake.provider.sendReply(parentPost(), "[AI] ready", signal)])
+  expect(reply).toMatchObject({ kind: "confirmed" })
+  expect(fake.writes.map(({ jid }) => jid)).toEqual([family.groupJid, aiGroupJid])
 })
 
 test("a phone that asks again while Baileys is still busy sending gets the message, and nobody else does", async () => {
   const fake = fakeWire()
-  const ask = async (id: string, remoteJid: string, participant: string) => fake.options()?.getMessage?.({ remoteJid, id, participant })
-  const found: (proto.IMessage | undefined)[] = []
-  fake.hooks.written = async (id) => {
-    for (const participant of [ben.lid, ben.jid.replace("@", ":3@"), anna.lid, cleo.lid]) found.push(await ask(id, ben.lid, participant))
-    found.push(await ask(id, cleo.lid, ben.lid))
-  }
-  await fake.send()
-  const message = { conversation: "[AI] hello" }
-  expect(found).toEqual([message, message, message, undefined, undefined])
-  // It goes through the hook again, for the account's own phone wrapped as its own message, and is no new message.
-  const content = found[0] ?? {}
-  await fake.options()?.patchMessageBeforeSending?.(content, [])
-  await fake.options()?.patchMessageBeforeSending?.({ deviceSentMessage: { message: content } }, [])
-  expect(async () => fake.options()?.patchMessageBeforeSending?.({ conversation: "anything else" }, [])).toThrow("not sent")
-  expect(fake.commits).toHaveLength(1)
+  const asked: Promise<proto.IMessage | undefined>[] = []
+  fake.onAfterWrite((id) => {
+    for (const participant of [lid, memberJid]) asked.push(Promise.resolve(fake.options()?.getMessage?.({ remoteJid: aiGroupJid, id, participant })))
+  })
+  await fake.provider.sendReply(parentPost(), "[AI] ready", new AbortController().signal)
+  expect(await Promise.all(asked)).toEqual([{ conversation: "[AI] ready" }, undefined])
 })
 
-test("announces the version it was given, and lets only the person's chat and the group be decrypted", () => {
+test("a note that failed does not keep the next reply from going out", async () => {
+  const fake = fakeWire()
+  fake.setRoster({ ...roster, size: 3 })
+  const signal = new AbortController().signal
+  const [note, reply] = await Promise.allSettled([fake.provider.sendFamily("notice", signal), fake.provider.sendReply(parentPost(), "[AI] ready", signal)])
+  expect(note.status).toBe("rejected")
+  expect(reply).toMatchObject({ value: { kind: "confirmed" } })
+})
+
+test("announces the version it was given, and reads only the owner's account and the two groups", () => {
   const options = fakeWire().options()
   expect(options?.version).toEqual(version)
-  expect([groupJid, ben.jid, ben.lid, ben.lid.replace("@", ":3@")].map((jid) => options?.shouldIgnoreJid?.(jid))).toEqual([false, false, false, false])
-  expect(["12000000003@g.us", cleo.jid, cleo.lid, anna.jid, anna.lid, "status@broadcast"].map((jid) => options?.shouldIgnoreJid?.(jid))).toEqual([true, true, true, true, true, true])
-})
-
-test("what somebody else writes in the group is not even decrypted", async () => {
-  const options = fakeWire().options()
-  const { creds, keys } = options?.auth ?? {}
-  const logger = options?.logger
-  if (!creds || !keys || !logger || !options.makeSignalRepository) throw new Error("no way to decrypt")
-  const transactional = addTransactionCapability(keys, logger, { maxCommitRetries: 1, delayBetweenTriesMs: 1 })
-  const repository = options.makeSignalRepository({ creds, keys: transactional }, logger)
-  const sealed = Buffer.alloc(80, 1)
-  for (const jid of [cleo.lid, cleo.jid, "15550002222@lid"]) {
-    expect(unpadRandomMax16(await repository.decryptGroupMessage({ group: groupJid, authorJid: jid, msg: sealed }))).toHaveLength(0)
-    expect(unpadRandomMax16(await repository.decryptMessage({ jid, type: "pkmsg", ciphertext: sealed }))).toHaveLength(0)
-  }
-  for (const jid of [ben.lid, ben.jid.replace("@", ":3@"), anna.lid]) {
-    await expect(Promise.resolve(repository.decryptGroupMessage({ group: groupJid, authorJid: jid, msg: sealed }))).rejects.toThrow()
-    await expect(repository.decryptMessage({ jid, type: "pkmsg", ciphertext: sealed })).rejects.toThrow()
-  }
+  expect([aiGroupJid, family.groupJid, ownerJid, lid].map((jid) => options?.shouldIgnoreJid?.(jid))).toEqual([false, false, false, false])
+  expect(["12000000003@g.us", memberJid, "status@broadcast"].map((jid) => options?.shouldIgnoreJid?.(jid))).toEqual([true, true, true])
 })
 
 test("keeps no file per message in the login folder", async () => {
@@ -283,13 +190,15 @@ test("a login folder that can't be written to ends the connection", async () => 
   await expect(provider.close()).rejects.toThrow("credentials")
 })
 
+const noPosts = { invalidate() {}, clear() {} }
+
 /** Each login ends with the next of these codes from WhatsApp, a negative one after a minute online. */
 async function logins(codes: number[], newest: WAVersion[] = []) {
   const statuses: string[] = []
   const announced: (WAVersion | undefined)[] = []
   let now = 0
   const exit = await runDedicatedConnection({
-    ownerJid: anna.jid, signal: never, now: () => now, ingest() {}, receipts() {}, lateAnswer() {}, newestVersion: async () => newest.shift(),
+    route: config, signal: new AbortController().signal, now: () => now, posts: noPosts, newestVersion: async () => newest.shift(),
     status: (status) => statuses.push(status),
     openProvider: (current) => {
       announced.push(current)
@@ -303,7 +212,7 @@ async function logins(codes: number[], newest: WAVersion[] = []) {
       })
       return provider
     },
-    runLive: async () => {},
+    runLive: () => ({ ingest: async () => {}, poll: async () => {} }),
   })
   return { exit, statuses, announced }
 }
@@ -321,18 +230,17 @@ test("announces a newer version when WhatsApp says this one is too old, once unt
   })
 })
 
-test("sends only after open and drain but takes messages from the start, backs off on disconnect and stops on removal", async () => {
+test("only starts each generation after open and drain, backs off on disconnect and stops on removal", async () => {
   const first = fakeWire()
   const second = fakeWire()
   const reopened = Promise.withResolvers<void>()
   const generations: number[] = []
-  const ingested: string[] = []
   const statuses: string[] = []
   const opened = Promise.withResolvers<void>()
   let attempts = 0
   let now = 2000
   const running = runDedicatedConnection({
-    ownerJid: anna.jid, signal: never, now: () => now, ingest: ({ type }) => { ingested.push(type) }, receipts() {}, lateAnswer() {},
+    route: config, signal: new AbortController().signal, now: () => now, posts: noPosts,
     newestVersion: async () => { throw new Error("only a refused version needs a newer one") },
     status: (status) => statuses.push(status),
     openProvider: () => {
@@ -343,12 +251,14 @@ test("sends only after open and drain but takes messages from the start, backs o
       reopened.resolve()
       return second.provider
     },
-    runLive: async () => { generations.push(now) },
+    runLive: ({ liveSince }) => {
+      generations.push(liveSince)
+      return { ingest: async () => {}, poll: async () => {} }
+    },
   })
   await opened.promise
   first.ev.emit("connection.update", { connection: "open" })
-  first.ev.emit("messages.upsert", { type: "append", messages: [] })
-  expect([generations, ingested]).toEqual([[], ["append"]])
+  expect(generations).toEqual([])
   first.ev.emit("connection.update", { receivedPendingNotifications: true })
   first.ev.emit("connection.update", { connection: "close", lastDisconnect: { error: new Boom("synthetic", { statusCode: DisconnectReason.connectionLost }), date: new Date(0) } })
   now = 4000

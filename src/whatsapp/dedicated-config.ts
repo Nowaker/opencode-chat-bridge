@@ -3,35 +3,26 @@ import { basename, isAbsolute, relative, resolve, sep } from "node:path"
 import { isRecord } from "../otp/guards"
 
 export class DedicatedRefusal extends Error {
-  constructor(readonly code: "config" | "credentials" | "identity" | "auth-locked") {
+  constructor(readonly code: "config" | "credentials" | "identity" | "auth-locked" | "family-scope") {
     super(code)
   }
 }
 
-/**
- * `reads`: whose messages in the group are for the AI. "person": both people are in it, and this device reads the other
- * one, as in the private chat. "account": the account's owner is alone in it and writes to their own device.
- */
-export type DeviceGroup = { readonly jid: string; readonly reads: "person" | "account" }
+export type FamilyConfig = {
+  readonly groupJid: string
+  readonly memberJid: string
+  readonly socketPath: string
+}
 
-/** The device linked to `account` writes to `person`, the other one, whose phone rings because the message is not their own. */
 export type DedicatedConfig = {
-  readonly version: 2
-  readonly account: string
-  readonly ownerJid: string
-  readonly person: string
-  readonly personJid: string
-  readonly personLid: string
-  readonly group?: DeviceGroup
-  /** Where the relay puts messages nobody asked for. */
-  readonly messagesTo: "private" | "group"
   readonly authDir: string
   readonly stateDir: string
   readonly relaySocketPath: string
-  readonly sentLog: string
+  readonly ownerJid: string
+  readonly aiGroupJid: string
+  readonly family?: FamilyConfig
 }
 
-const KEYS = new Set(["version", "account", "ownerJid", "person", "personJid", "personLid", "group", "messagesTo", "authDir", "stateDir", "relaySocketPath", "sentLog"])
 const ACCOUNT_JID = /^([1-9]\d{0,19})(?::\d{1,4})?@(s\.whatsapp\.net|lid)$/
 const GROUP_JID = /^[1-9]\d{0,29}(?:-\d{1,20})?@g\.us$/
 
@@ -41,21 +32,15 @@ export function canonicalAccountJid(value: unknown): string | undefined {
   if (match) return `${match[1]}@${match[2]}`
 }
 
-export function isPersonName(value: unknown): value is string {
-  return typeof value === "string" && /^[a-z][a-z0-9-]{0,19}$/.test(value)
-}
-
-function exactAccountJid(value: unknown, server: "s.whatsapp.net" | "lid"): string {
+function exactAccountJid(value: unknown): string {
   const jid = canonicalAccountJid(value)
-  if (!jid || jid !== value || !jid.endsWith(`@${server}`)) throw new DedicatedRefusal("config")
+  if (!jid || jid !== value) throw new DedicatedRefusal("config")
   return jid
 }
 
-function deviceGroup(value: unknown): DeviceGroup | undefined {
-  if (value === undefined) return
-  if (!isRecord(value) || Object.keys(value).some((key) => key !== "jid" && key !== "reads") || typeof value.jid !== "string" ||
-      !GROUP_JID.test(value.jid) || (value.reads !== "person" && value.reads !== "account")) throw new DedicatedRefusal("config")
-  return { jid: value.jid, reads: value.reads }
+function exactGroupJid(value: unknown): string {
+  if (typeof value !== "string" || value !== value.trim() || !GROUP_JID.test(value)) throw new DedicatedRefusal("config")
+  return value
 }
 
 function absolutePath(value: unknown): string {
@@ -80,22 +65,30 @@ function overlaps(first: string, second: string): boolean {
 }
 
 export function parseConfig(value: unknown): DedicatedConfig {
-  if (!isRecord(value) || Object.keys(value).some((key) => !KEYS.has(key)) || value.version !== 2) throw new DedicatedRefusal("config")
-  const { account, person, messagesTo } = value
-  const ownerJid = exactAccountJid(value.ownerJid, "s.whatsapp.net")
-  const personJid = exactAccountJid(value.personJid, "s.whatsapp.net")
-  const personLid = exactAccountJid(value.personLid, "lid")
-  const group = deviceGroup(value.group)
+  if (!isRecord(value) || Object.keys(value).some((key) => !["authDir", "stateDir", "relaySocketPath", "ownerJid", "aiGroupJid", "family"].includes(key))) {
+    throw new DedicatedRefusal("config")
+  }
   const authDir = absolutePath(value.authDir)
   const stateDir = absolutePath(value.stateDir)
   const relaySocketPath = socketPath(value.relaySocketPath)
-  const sentLog = absolutePath(value.sentLog)
-  if (!isPersonName(account) || !isPersonName(person) || account === person || ownerJid === personJid ||
-      (messagesTo !== "private" && (messagesTo !== "group" || group?.reads !== "person")) ||
-      basename(authDir) !== "whatsapp-linked-auth" || [stateDir, relaySocketPath, sentLog].some((path) => overlaps(authDir, path))) {
+  const ownerJid = exactAccountJid(value.ownerJid)
+  const aiGroupJid = exactGroupJid(value.aiGroupJid)
+  if (basename(authDir) !== "whatsapp-linked-auth" || overlaps(authDir, stateDir) || overlaps(authDir, relaySocketPath)) {
     throw new DedicatedRefusal("config")
   }
-  return { version: 2, account, ownerJid, person, personJid, personLid, ...(group && { group }), messagesTo, authDir, stateDir, relaySocketPath, sentLog }
+  if (value.family === undefined) return { authDir, stateDir, relaySocketPath, ownerJid, aiGroupJid }
+  if (!isRecord(value.family) || Object.keys(value.family).some((key) => !["groupJid", "memberJid", "socketPath"].includes(key))) {
+    throw new DedicatedRefusal("config")
+  }
+  const family = {
+    groupJid: exactGroupJid(value.family.groupJid),
+    memberJid: exactAccountJid(value.family.memberJid),
+    socketPath: socketPath(value.family.socketPath),
+  }
+  if (family.groupJid === aiGroupJid || family.memberJid === ownerJid || family.socketPath === relaySocketPath || overlaps(authDir, family.socketPath)) {
+    throw new DedicatedRefusal("config")
+  }
+  return { authDir, stateDir, relaySocketPath, ownerJid, aiGroupJid, family }
 }
 
 /** Open an owned regular 0600 file without following a symlink or blocking on a FIFO. */

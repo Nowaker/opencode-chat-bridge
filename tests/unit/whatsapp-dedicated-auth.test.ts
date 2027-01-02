@@ -4,12 +4,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BufferJSON, initAuthCreds, proto } from "baileys"
 import { loadDedicatedAuth, lockDedicatedAuth } from "../../src/whatsapp/dedicated-auth"
-import { DedicatedRefusal, loadDedicatedConfig, parseConfig } from "../../src/whatsapp/dedicated-config"
-import { anna, ben, deviceConfig, groupJid } from "../support/whatsapp-device"
+import { DedicatedRefusal, loadDedicatedConfig } from "../../src/whatsapp/dedicated-config"
 
 function runtime() {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "whatsapp-dedicated-auth-"))
-  const config = deviceConfig(directory, { group: { jid: groupJid, reads: "person" } })
+  const config = {
+    authDir: join(directory, "whatsapp-linked-auth"), stateDir: join(directory, "state"),
+    relaySocketPath: join(directory, "relay.sock"), ownerJid: "15550001111@s.whatsapp.net", aiGroupJid: "12000000001@g.us",
+  }
   const path = join(directory, "config.json")
   writeFileSync(path, JSON.stringify(config), { mode: 0o600 })
   return { config, path, [Symbol.dispose]: () => rmSync(directory, { recursive: true }) }
@@ -23,34 +25,6 @@ test("only owned 0600 config files are accepted, and a symlink cannot redirect c
   expect(() => loadDedicatedConfig(link)).toThrow("config")
   chmodSync(f.path, 0o644)
   expect(() => loadDedicatedConfig(f.path)).toThrow("config")
-})
-
-const device = deviceConfig("/private/anna")
-test.each([
-  ["another version", { version: 1 }],
-  ["a field nobody knows", { familyGroup: groupJid }],
-  ["the account as its own person", { person: "anna" }],
-  ["the owner's number as the person's", { personJid: anna.jid }],
-  ["a name that could be a path", { account: "../ben" }],
-  ["a number in place of the LID", { personLid: ben.jid }],
-  ["a LID in place of the number", { ownerJid: anna.lid }],
-  ["a device's own id", { personJid: "15550002222:3@s.whatsapp.net" }],
-  ["a person as the group", { group: { jid: ben.jid, reads: "person" } }],
-  ["a group without a reader", { group: { jid: groupJid } }],
-  ["messages to a group there is none of", { messagesTo: "group" }],
-  ["messages to a group its owner is alone in", { messagesTo: "group", group: { jid: groupJid, reads: "account" } }],
-  ["the log inside the login", { sentLog: "/private/anna/whatsapp-linked-auth/anna.jsonl" }],
-  ["a login folder of another name", { authDir: "/private/anna/auth" }],
-  ["a relative path", { stateDir: "state" }],
-  ["a socket path too long to open", { relaySocketPath: `/${"x".repeat(107)}` }],
-])("the device file refuses %s", (_name, change) => {
-  expect(() => parseConfig({ ...device, ...change })).toThrow("config")
-})
-
-test("the device file takes both kinds of group", () => {
-  for (const more of [{ messagesTo: "group", group: { jid: groupJid, reads: "person" } }, { group: { jid: groupJid, reads: "account" } }] as const) {
-    expect(parseConfig({ ...device, ...more })).toEqual({ ...device, ...more })
-  }
 })
 
 test("nothing a library logs to the console gets out, but the fixed status lines do", () => {

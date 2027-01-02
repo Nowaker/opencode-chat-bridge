@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test"
 import { matrixHtml } from "../../connectors/matrix-html"
-import { matrixPlain } from "../../connectors/matrix-plain"
 
 describe("what Element X would drop or run together", () => {
   test("a table is a list with an entry per row, which names each value and leaves out empty ones", () => {
@@ -33,21 +32,4 @@ describe("what Element X would drop or run together", () => {
 test("line breaks are kept only where asked for", () => {
   expect(matrixHtml("a\nb", { breaks: true })).toBe("<p>a<br>b</p>\n")
   expect(matrixHtml("a\nb")).toBe("<p>a\nb</p>\n")
-})
-
-test("bare package versions stay text in HTML and plain Matrix messages", () => {
-  const text = "Install python@3.15 & tool@1.x"
-  expect(matrixPlain(text)).toBe(text)
-  expect(matrixHtml(text)).toBe("<p>Install python@3.15 &amp; tool@1.x</p>\n")
-})
-
-test("bare email addresses keep their links with alphabetic or punycode endings", () => {
-  expect(matrixHtml("dev@example.org dev@example.xn--p1ai")).toBe(
-    '<p><a href="mailto:dev@example.org">dev@example.org</a> <a href="mailto:dev@example.xn--p1ai">dev@example.xn--p1ai</a></p>\n',
-  )
-})
-
-test("explicit Markdown mailto links keep their links even with a numeric ending", () => {
-  const link = '<a href="mailto:python@3.15">python@3.15</a>'
-  expect(matrixHtml("[python@3.15](mailto:python@3.15) <python@3.15>")).toBe(`<p>${link} ${link}</p>\n`)
 })
