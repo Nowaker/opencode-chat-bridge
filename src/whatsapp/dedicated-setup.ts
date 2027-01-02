@@ -112,7 +112,7 @@ async function readGroups(provider: Provider, name: string): Promise<GroupMetada
   }
 }
 
-async function groupNamed(subject: string, { name, ownerJid, auth }: Login, openWire: OpenWire | undefined, newest: typeof newestVersion): Promise<GroupMetadata | undefined> {
+async function groupsOf({ name, ownerJid, auth }: Login, openWire: OpenWire | undefined, newest: typeof newestVersion): Promise<GroupMetadata[]> {
   const connect = dedicatedProvider({ ownerJid }, auth, openWire)
   let groups = await readGroups(connect(), name)
   if (groups === "outdated") {
@@ -120,24 +120,39 @@ async function groupNamed(subject: string, { name, ownerJid, auth }: Login, open
     if (version) groups = await readGroups(connect(version), name)
   }
   if (groups === "outdated") throw new SetupRefusal("WhatsApp refused this client as too old (code 405). Baileys needs an update.")
+  return groups
+}
+
+/** What the two devices found, each in its own account. */
+type Found = readonly [login: Login, groups: readonly GroupMetadata[]]
+
+function groupNamed(subject: string, [{ name }, groups]: Found): GroupMetadata | undefined {
   const label = (value: string): string => value.normalize("NFC").trim()
   const found = groups.filter((group) => typeof group.subject === "string" && label(group.subject) === label(subject))
   if (found.length > 1) throw new SetupRefusal(`"${name}" is in ${found.length} groups named "${subject}". Rename all but the right one.`)
   return found[0]
 }
 
+/** The group of this name, as each of the two devices sees it. */
+function inEither(subject: string, found: readonly [Found, Found]): readonly [GroupMetadata | undefined, GroupMetadata | undefined] {
+  const [[first], [second]] = found
+  const [mine, theirs] = [groupNamed(subject, found[0]), groupNamed(subject, found[1])]
+  if (!mine && !theirs) throw new SetupRefusal(`Neither "${first.name}" nor "${second.name}" is in a group named "${subject}".`)
+  if (mine && theirs && mine.id !== theirs.id) {
+    throw new SetupRefusal(`"${first.name}" and "${second.name}" are each in a group of their own named "${subject}". Rename one of them.`)
+  }
+  return [mine, theirs]
+}
+
 /** What each of the two devices does with the group of this name. */
-async function chooseGroup(subject: string, logins: readonly [Login, Login], openWire: OpenWire | undefined, newest: typeof newestVersion): Promise<{
+function chooseGroup(subject: string, found: readonly [Found, Found]): {
   readonly groups: readonly [DeviceGroup | undefined, DeviceGroup | undefined]
   readonly summary: string
-}> {
-  const [first, second] = logins
-  const mine = await groupNamed(subject, first, openWire, newest)
-  const theirs = await groupNamed(subject, second, openWire, newest)
+} {
+  const [[first], [second]] = found
+  const [mine, theirs] = inEither(subject, found)
   const wanted = "It must hold exactly these two people, or one of them alone."
-  if (!mine && !theirs) throw new SetupRefusal(`Neither "${first.name}" nor "${second.name}" is in a group named "${subject}".`)
   if (mine && theirs) {
-    if (mine.id !== theirs.id) throw new SetupRefusal(`"${first.name}" and "${second.name}" are each in a group of their own named "${subject}". Rename one of them.`)
     if (![mine, theirs].every((group) => holdsExactly(group, [first.aliases, second.aliases]))) {
       throw new SetupRefusal(`"${subject}" is a community or holds somebody else (${mine.participants.length} members). ${wanted}`)
     }
@@ -150,6 +165,24 @@ async function chooseGroup(subject: string, logins: readonly [Login, Login], ope
   }
   const alone = { jid: group.id, reads: "account" } as const
   return { groups: mine ? [alone, undefined] : [undefined, alone], summary: `Group "${subject}": ${member.name} alone.` }
+}
+
+/** Whose notes group this is. Only the device of the person in it gets it. */
+function chooseNotes(subject: string, found: readonly [Found, Found], group: string | undefined): {
+  readonly notes: readonly [DedicatedConfig["notes"], DedicatedConfig["notes"]]
+  readonly summary: string
+} {
+  const [[first], [second]] = found
+  const [mine, theirs] = inEither(subject, found)
+  if (mine && theirs) throw new SetupRefusal(`"${subject}" holds both "${first.name}" and "${second.name}". The notes group must hold one of them alone.`)
+  const [notes, member] = mine ? [mine, first] as const : [theirs, second] as const
+  if (!notes || !holdsExactly(notes, [member.aliases])) {
+    const why = notes && notes.participants.length > 1 ? `holds somebody else (${notes.participants.length} members)` : "is a community or doesn't show all its members"
+    throw new SetupRefusal(`"${subject}" ${why}. The notes group must hold one of the two people alone.`)
+  }
+  if (notes.id === group) throw new SetupRefusal(`"${subject}" can be the group or the notes group, not both.`)
+  const { id: jid } = notes
+  return { notes: mine ? [{ jid }, undefined] : [undefined, { jid }], summary: `Notes group "${subject}": ${member.name} alone. All that ${member.name} writes there goes to the AI.` }
 }
 
 /** Says whether the phone linked as `name` is that person's, without connecting to WhatsApp. */
@@ -167,6 +200,7 @@ export async function checkLogin(rootPath: string, name: string): Promise<string
  */
 export async function configureDevices(rootPath: string, options: {
   readonly group?: string | undefined
+  readonly notes?: string | undefined
   /** Where messages nobody asked for go. */
   readonly messagesTo: DedicatedConfig["messagesTo"]
   readonly sentLogs: string
@@ -177,18 +211,21 @@ export async function configureDevices(rootPath: string, options: {
   const [[firstName, firstNumber] = ["", ""], [secondName, secondNumber] = ["", ""]] = readPeople(root)
   using first = await openLogin(root, firstName, firstNumber)
   using second = await openLogin(root, secondName, secondNumber)
-  const { groups, summary } = options.group === undefined ? { groups: [undefined, undefined], summary: undefined }
-    : await chooseGroup(options.group, [first, second], options.openWire, options.newest ?? newestVersion)
+  const look = async (login: Login): Promise<Found> => [login, await groupsOf(login, options.openWire, options.newest ?? newestVersion)]
+  const found = options.group === undefined && options.notes === undefined ? undefined : [await look(first), await look(second)] as const
+  const { groups, summary } = found && options.group !== undefined ? chooseGroup(options.group, found) : { groups: [undefined, undefined], summary: undefined }
+  const { notes, summary: notesSummary } = found && options.notes !== undefined ? chooseNotes(options.notes, found, groups.find(Boolean)?.jid)
+    : { notes: [undefined, undefined], summary: undefined }
   if (options.messagesTo === "group" && !groups.every((group) => group?.reads === "person")) {
     throw new SetupRefusal("Messages can only go to a group that holds both people. Name one with --group.")
   }
-  const device = (own: Login, other: Login, group: DeviceGroup | undefined): DedicatedConfig => parseConfig({
+  const device = (own: Login, other: Login, group: DeviceGroup | undefined, notes: DedicatedConfig["notes"]): DedicatedConfig => parseConfig({
     version: 2, account: own.name, ownerJid: own.ownerJid, person: other.name, personJid: other.ownerJid, personLid: other.lid,
-    ...(group && { group }), messagesTo: options.messagesTo, authDir: own.authDir, stateDir: join(own.directory, "state"),
+    ...(group && { group }), ...(notes && { notes }), messagesTo: options.messagesTo, authDir: own.authDir, stateDir: join(own.directory, "state"),
     relaySocketPath: join(own.directory, "relay", "relay.sock"), sentLog: join(options.sentLogs, `${own.name}.jsonl`),
   })
-  const configs = [[first, device(first, second, groups[0])], [second, device(second, first, groups[1])]] as const
-  return [...(summary === undefined ? [] : [summary]), ...configs.map(([{ name, directory }, config]) => {
+  const configs = [[first, device(first, second, groups[0], notes[0])], [second, device(second, first, groups[1], notes[1])]] as const
+  return [...[summary, notesSummary].filter((line) => line !== undefined), ...configs.map(([{ name, directory }, config]) => {
     const path = join(directory, "device.json")
     writePrivateText(path, `${JSON.stringify(config, null, 2)}\n`)
     return `Saved ${path}: the device of "${name}" writes to ${config.person}.`

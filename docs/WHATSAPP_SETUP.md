@@ -272,16 +272,19 @@ Then the same for the other person. `--check` doesn't connect and prints only na
 ### 3. Set both devices up
 
 ```bash
-bun --no-env-file scripts/whatsapp-configure.ts --root ~/whatsapp [--group "Group name"] [--messages-to private|group] [--sent-logs DIR]
+bun --no-env-file scripts/whatsapp-configure.ts --root ~/whatsapp [--group "Group name"] [--notes "Group name"] [--messages-to private|group] [--sent-logs DIR]
 ```
 
 This writes `device.json` for each person, for the connector and the relay. Each device learns the other person's number from the other login. Stop both connectors before you run it again.
 
 - `--group` adds one group, by its exact name. It must hold exactly the two people, and both devices use it, or one of them alone, and only their device does. This connects to WhatsApp for a moment; a message that arrives just then is not passed on.
+- `--notes` adds a notes group, by its exact name: a group that holds one of the two people alone, other than the one named with `--group`. All that this person writes there goes to the AI, without `!oc`. Give it again at every run; without it there is no notes group.
 - `--sent-logs` is the folder for the log of sent messages, `/srv/whatsapp-sent` unless you name another. Make it yourself: the connector creates the file but never the folder, and sends nothing while the folder is missing.
 - Messages nobody asked for go to the private chat. `--messages-to group` sends them to the group instead, if both people are in it. Give it again at every run.
 
 Exit status: 0 saved, 1 no connection, 2 refused, 3 a device is logged out.
+
+A connector from before the notes group refuses a `device.json` that names one, and a relay from before it turns every note down, which is then lost. So update both before you use `--notes`, and run the setup without it before you go back to an older version.
 
 ### 4. Run one connector for each person
 

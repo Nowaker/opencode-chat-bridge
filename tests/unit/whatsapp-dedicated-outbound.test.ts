@@ -4,13 +4,13 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RelayClient, RelayError } from "../../src/relay/client"
 import type { OutboxItem } from "../../src/relay/types"
-import type { DeviceGroup } from "../../src/whatsapp/dedicated-config"
+import type { DedicatedConfig } from "../../src/whatsapp/dedicated-config"
 import { DedicatedOutbound, SendPause } from "../../src/whatsapp/dedicated-outbound"
 import type { Outgoing, SendOutcome } from "../../src/whatsapp/dedicated-provider"
 import { DAY_MS, DeviceStore } from "../../src/whatsapp/dedicated-store"
 import { SentLogError } from "../../src/whatsapp/sent-log"
 import type { SentLine } from "../../src/whatsapp/sent-log"
-import { ben, cleo, deviceConfig, groupJid } from "../support/whatsapp-device"
+import { anna, ben, cleo, deviceConfig, groupJid, notesJid } from "../support/whatsapp-device"
 
 const start = 1_800_000_000_000
 const MINUTE = 60_000
@@ -30,8 +30,8 @@ afterEach(() => {
 })
 
 /** One connection's sending side. `outcome`: what becomes of a message once it may leave; without one the process dies there. */
-function device({ group, polling, stop = new AbortController(), pause = new SendPause() }: {
-  group?: DeviceGroup; polling?: Pick<RelayClient, "outbox">; stop?: AbortController; pause?: SendPause
+function device({ group, notes, polling, stop = new AbortController(), pause = new SendPause() }: {
+  group?: DedicatedConfig["group"]; notes?: DedicatedConfig["notes"]; polling?: Pick<RelayClient, "outbox">; stop?: AbortController; pause?: SendPause
 } = {}) {
   const waits: number[] = []
   let lookUps = 0
@@ -45,7 +45,7 @@ function device({ group, polling, stop = new AbortController(), pause = new Send
     if (fake.relayFails) throw new RelayError("nobody there")
     settled.push(call)
   }
-  const outbound = new DedicatedOutbound(deviceConfig(directory, group && { group }), {
+  const outbound = new DedicatedOutbound(deviceConfig(directory, { ...(group && { group }), ...(notes && { notes }) }), {
     signal: stop.signal,
     provider: {
       async send({ commit, ...message }) {
@@ -125,6 +125,16 @@ describe("an item the relay offers", () => {
     await f.deliver({ ...item, roomId: groupJid })
     await f.deliver({ ...item, roomId: groupJid, outboxId: "obx_2", kind: "reply" })
     expect(f.settled).toEqual([notSent("invalid item", true, { refusalReason: "invalid-item" }), ["ack", "obx_2", "M1"]])
+  })
+
+  test("answers go to the notes group and quote the note, and nothing nobody asked for does", async () => {
+    const f = device({ group: { jid: groupJid, reads: "person" }, notes: { jid: notesJid } })
+    store.keep({ eventId: "NOTE", chat: notesJid, participant: anna.lid, typed: "fix the clock", postedAt: start, request: undefined })
+    await f.deliver({ ...item, roomId: notesJid })
+    await f.deliver({ ...item, roomId: notesJid, outboxId: "obx_2", kind: "reply", replyToEventId: "NOTE" })
+    await f.deliver({ ...item, roomId: notesJid, outboxId: "obx_3", kind: "notice" })
+    expect(f.settled).toEqual([notSent("invalid item", true, { refusalReason: "invalid-item" }), ["ack", "obx_2", "M1"], ["ack", "obx_3", "M2"]])
+    expect(f.sends[0]).toEqual({ chat: notesJid, text: "[AI] bring the keys", quoted: { eventId: "NOTE", participant: anna.lid, typed: "fix the clock" } })
   })
 
   test("without an id of its own cannot even be refused", async () => {

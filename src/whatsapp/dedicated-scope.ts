@@ -2,12 +2,12 @@ import { normalizeMessageContent, proto } from "baileys"
 import type { Contact, GroupMetadata, WAMessage } from "baileys"
 import { isRecord } from "../otp/guards"
 import { DEFAULT_AI_PREFIX, WHATSAPP_MAX_MESSAGE_LENGTH } from "../whatsapp-format"
-import { canonicalAccountJid } from "./dedicated-config"
+import { canonicalAccountJid, groupOf } from "./dedicated-config"
 import type { DedicatedConfig, DeviceGroup } from "./dedicated-config"
 
 /** Every id one account goes by: its number and its LID. */
 export type Aliases = ReadonlySet<string>
-export type DeviceChats = Pick<DedicatedConfig, "personJid" | "personLid" | "group">
+export type DeviceChats = Pick<DedicatedConfig, "personJid" | "personLid" | "group" | "notes">
 
 export function providerMessageId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value)
@@ -107,6 +107,20 @@ function bounded(text: string): string {
   return kept === clean ? clean : `${kept.replace(/[\uD800-\uDBFF]$/, "")}\n(cut here; the whole message has ${clean.length} characters)`
 }
 
+/** The start of a message, on one line. */
+function excerpt(text: string): string {
+  const line = text.replace(/\s+/gu, " ").trim()
+  return line.length > 200 ? `${line.slice(0, 200).replace(/[\uD800-\uDBFF]$/, "")}…` : line
+}
+
+/** A note as the AI gets it. One that answers an earlier note says which, because nobody else knows that one's id. */
+export function noteText({ text, typed, forwarded, reply }: Pick<Extract<Observed, { readonly kind: "message" }>, "text" | "typed" | "forwarded" | "reply">, toAi: boolean): string {
+  // Nothing may vanish here, so a trigger alone stays one.
+  const said = text || typed.trim()
+  const earlier = reply?.quoted && !toAi ? `(in reply to "${excerpt(reply.quoted)}") ` : ""
+  return said && `${forwarded ? "(forwarded) " : ""}${earlier.length + said.length > MAX_INBOUND_LENGTH ? "" : earlier}${said}`
+}
+
 /** Who wrote where. `participant` is the id the writer had on the wire. */
 type Place = { readonly chat: string; readonly writer: "person" | "owner"; readonly participant: string }
 
@@ -123,11 +137,13 @@ export type Observed =
     readonly text: string
     readonly command: boolean
     readonly forwarded: boolean
-    readonly reply: { readonly eventId: string; readonly toAi: boolean } | undefined
+    /** `quoted`: what the other message said, as the writer's phone repeats it. */
+    readonly reply: { readonly eventId: string; readonly toAi: boolean; readonly quoted: string } | undefined
   })
 
-function place({ key }: WAMessage, owner: Aliases, { personJid, personLid, group }: DeviceChats): Place | undefined {
-  const person = personAliases({ personJid, personLid })
+function place({ key }: WAMessage, owner: Aliases, chats: DeviceChats): Place | undefined {
+  const { personJid } = chats
+  const person = personAliases(chats)
   const remote = canonicalAccountJid(key.remoteJid)
   if (remote && person.has(remote)) {
     if (key.fromMe) return { chat: personJid, writer: "owner", participant: personJid }
@@ -136,7 +152,8 @@ function place({ key }: WAMessage, owner: Aliases, { personJid, personLid, group
     if (key.remoteJidAlt && (!alternative || !person.has(alternative))) return
     return { chat: personJid, writer: "person", participant: remote }
   }
-  if (!group || key.remoteJid !== group.jid) return
+  const group = key.remoteJid ? groupOf(chats, key.remoteJid) : undefined
+  if (!group) return
   const participant = canonicalAccountJid(key.participant)
   const known = [owner, person].find((account) => participant && account.has(participant))
   const alternative = canonicalAccountJid(key.participantAlt)
@@ -157,18 +174,24 @@ export function observe(message: WAMessage, owner: Aliases, chats: DeviceChats):
     const target = reaction.key?.id
     return reaction.text && providerMessageId(target) ? { ...event, kind: "reaction", emoji: reaction.text, target } : undefined
   }
+  const isNote = at.chat === chats.notes?.jid
+  // An album only announces its pictures, and each of them comes as a message of its own.
+  if (isNote && normalizeMessageContent(message.message)?.albumMessage) return
   // WhatsApp shows these on the phone only.
   const content = key.isViewOnce && !message.message ? { typed: "", other: withheld("view-once message"), context: undefined } : written(message.message)
   if (!content) return
   const { typed, other, context } = content
-  if (typed.startsWith(DEFAULT_AI_PREFIX)) return { ...event, kind: "ai" }
+  const forwarded = context?.isForwarded === true
+  // No AI message is sent as a forwarded one. In the notes group its owner can pass one on as a note.
+  if (typed.startsWith(DEFAULT_AI_PREFIX) && !(forwarded && isNote)) return { ...event, kind: "ai" }
   // A reply from elsewhere, for one to somebody's status, names the chat its parent is in.
   const parent = context?.stanzaId && !context.remoteJid && providerMessageId(context.stanzaId) ? context.stanzaId : undefined
+  const quoted = parent === undefined ? undefined : written(context?.quotedMessage)
   const command = /^!oc(?:\s|$)/iu.test(typed)
   return {
-    ...event, kind: "message", typed: typed || other || "", command, forwarded: context?.isForwarded === true,
+    ...event, kind: "message", typed: typed || other || "", command, forwarded,
     text: bounded([command ? typed.slice(3) : typed, other ?? ""].map((part) => part.trim()).filter(Boolean).join("\n")),
-    reply: parent === undefined ? undefined : { eventId: parent, toAi: written(context?.quotedMessage)?.typed.startsWith(DEFAULT_AI_PREFIX) === true },
+    reply: parent === undefined ? undefined : { eventId: parent, toAi: quoted?.typed.startsWith(DEFAULT_AI_PREFIX) === true, quoted: quoted?.typed || quoted?.other || "" },
   }
 }
 

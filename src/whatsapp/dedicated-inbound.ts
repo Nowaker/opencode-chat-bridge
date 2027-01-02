@@ -2,8 +2,9 @@ import type { BaileysEventMap, WAMessage } from "baileys"
 import { RelayError } from "../relay/client"
 import type { RelayClient } from "../relay/client"
 import type { InboundRequest } from "../relay/types"
+import { groupOf } from "./dedicated-config"
 import type { DedicatedConfig } from "./dedicated-config"
-import { observe } from "./dedicated-scope"
+import { noteText, observe } from "./dedicated-scope"
 import type { Aliases, Observed } from "./dedicated-scope"
 import { DAY_MS, RESTRICTED_CODE, WHICH } from "./dedicated-store"
 import type { Asked, DeviceStore, SentRow } from "./dedicated-store"
@@ -27,7 +28,7 @@ export class DedicatedInbound {
   private arrived = Promise.withResolvers<void>()
 
   constructor(
-    private readonly config: Pick<DedicatedConfig, "ownerJid" | "personJid" | "personLid" | "group">,
+    private readonly config: Pick<DedicatedConfig, "ownerJid" | "personJid" | "personLid" | "group" | "notes">,
     private readonly dependencies: {
       readonly store: DeviceStore
       readonly relay: Pick<RelayClient, "inbound" | "ack">
@@ -70,11 +71,11 @@ export class DedicatedInbound {
       return
     }
     this.unreadable.delete(eventId)
-    if (observed.kind === "ai") {
+    if (observed.kind === "ai" || store.sentAs(chat, eventId)) {
       if (earlier) store.reopenQuestions(earlier.passed)
       return
     }
-    const toAccount = chat === config.group?.jid && config.group.reads === "account"
+    const toAccount = groupOf(config, chat)?.reads === "account"
     const read = observed.writer === (toAccount ? "owner" : "person") && postedAt > time - DAY_MS
     const keep = (typed: string, request: Pick<InboundRequest, "text" | "implicit" | "replyToEventId" | "reaction"> | undefined): void => {
       store.keep({ eventId, chat, participant, typed, postedAt, request: request && {
@@ -90,10 +91,25 @@ export class DedicatedInbound {
       }
       return
     }
+    if (chat === config.notes?.jid) {
+      if (read) this.note(observed, keep)
+      return
+    }
     const asked = earlier?.asked ?? store.passQuestions(chat, postedAt).asked
     // Somebody has written since, so what an unreadable message passed stays passed, whatever that one turns out to be.
     for (const other of this.unreadable.values()) if (other.chat === chat) other.passed = []
     if (read) this.answer(observed, toAccount ? { kind: "nothing" } : asked, keep)
+  }
+
+  /** All that the owner writes in their notes group is for the AI, in whatever form. */
+  private note(message: Message, keep: (typed: string, request: Pick<InboundRequest, "text" | "implicit" | "replyToEventId">) => void): void {
+    const { store, now } = this.dependencies
+    const { chat, reply, typed } = message
+    const own = reply && store.sentAs(chat, reply.eventId)
+    if (own && reply) store.learn(reply.eventId, "confirmed", now())
+    const toAi = Boolean(own) || reply?.toAi === true
+    const text = noteText(message, toAi)
+    if (text) keep(typed, { text, implicit: false, ...(toAi && reply && { replyToEventId: reply.eventId }) })
   }
 
   private answer({ chat, command, forwarded, reply, text, typed }: Message, asked: Asked,

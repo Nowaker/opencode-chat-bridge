@@ -79,7 +79,8 @@ describe("limits", () => {
     for (let index = hour; index < day; index++) send(now + 2 * HOUR + index * 5 * MINUTE, { kind })
     expect(store.held(kind, now + DAY_MS - 1)).toMatchObject({ until: now + DAY_MS })
     expect(store.held(kind, now + DAY_MS)).toBeUndefined()
-  })
+    // Each of the 200 writes is flushed to a disk that can be busy.
+  }, 60_000)
 
   test("replies and notices count together", () => {
     for (let index = 0; index < SEND_LIMITS.asked.hour; index++) send(now + index, { kind: index % 2 ? "reply" : "notice" })

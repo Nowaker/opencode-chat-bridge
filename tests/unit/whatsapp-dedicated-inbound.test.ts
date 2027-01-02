@@ -6,10 +6,10 @@ import { proto } from "baileys"
 import type { WAMessage } from "baileys"
 import { RelayError } from "../../src/relay/client"
 import type { InboundRequest, InboundResponse } from "../../src/relay/types"
-import type { DeviceGroup } from "../../src/whatsapp/dedicated-config"
+import type { DedicatedConfig, DeviceGroup } from "../../src/whatsapp/dedicated-config"
 import { DedicatedInbound } from "../../src/whatsapp/dedicated-inbound"
 import { DAY_MS, DeviceStore, WHICH } from "../../src/whatsapp/dedicated-store"
-import { anna, ben, cleo, deviceConfig, groupJid } from "../support/whatsapp-device"
+import { anna, ben, cleo, deviceConfig, groupJid, notesJid } from "../support/whatsapp-device"
 
 const start = 1_800_000_000_000
 const MINUTE = 60_000
@@ -30,14 +30,14 @@ afterEach(() => {
 })
 
 /** One device's reading side, and a relay that answers as told, "accepted" when nothing is left to say. */
-function device(group?: DeviceGroup) {
+function device(group?: DeviceGroup, notes?: DedicatedConfig["notes"]) {
   const calls: string[] = []
   const requests: InboundRequest[] = []
   const answers: (InboundResponse | RelayError)[] = []
   const acks: (RelayError | undefined)[] = []
   const statuses: string[] = []
   let idle = (): void => {}
-  const inbound = new DedicatedInbound(deviceConfig(directory, group && { group }), {
+  const inbound = new DedicatedInbound(deviceConfig(directory, { ...(group && { group }), ...(notes && { notes }) }), {
     store, now: () => now, status: (status) => statuses.push(status),
     async pause(ms) {
       now += ms
@@ -345,6 +345,84 @@ describe("in a group", () => {
     )
     const own = { ...base, roomId: groupJid, sender: anna.jid }
     expect(f.kept()).toEqual([{ ...own, eventId: "COMMAND", text: "hello" }, { ...own, eventId: "REPLY", text: "and?", replyToEventId: "A1" }, { ...base, eventId: "PRIVATE", text: "hello" }])
+  })
+})
+
+describe("in the notes group", () => {
+  const notes = { jid: notesJid }
+  const note = (content: Content, { key, ...how }: How = {}): WAMessage => inGroup(content, { from: anna, ...how, key: { remoteJid: notesJid, ...key } })
+  const own = { ...base, roomId: notesJid, sender: anna.jid }
+
+  const written: [string, Content, string][] = [
+    ["a plain text", said("fix the clock\n\n1. first\n2. second"), "fix the clock\n\n1. first\n2. second"],
+    ["a text with the trigger", said("!oc fix the clock"), "fix the clock"],
+    ["nothing but the trigger", said("!oc"), "!oc"],
+    ["a picture", { imageMessage: {} }, "(picture; its content isn't passed on)"],
+    ["a picture with a caption", { imageMessage: { caption: "this one" } }, "this one\n(picture; its content isn't passed on)"],
+    ["a voice message", { audioMessage: { ptt: true, seconds: 14 } }, "(voice message, 0:14; its content isn't passed on)"],
+    ["a file", { documentMessage: {} }, "(file; its content isn't passed on)"],
+    ["a text from somebody else", { extendedTextMessage: { text: "fix it", contextInfo: { isForwarded: true } } }, "(forwarded) fix it"],
+    ["a command from somebody else", { extendedTextMessage: { text: "!oc fix it", contextInfo: { isForwarded: true } } }, "(forwarded) fix it"],
+    ["an AI message passed on by hand", { extendedTextMessage: { text: "[AI] the clock is slow", contextInfo: { isForwarded: true } } }, "(forwarded) [AI] the clock is slow"],
+    ["a Reply to an earlier note", reply("NOTE", "fix  the\nclock", "this one first"), '(in reply to "fix the clock") this one first'],
+    ["a Reply to an earlier picture", { extendedTextMessage: { text: "like here", contextInfo: { stanzaId: "NOTE", quotedMessage: { imageMessage: {} } } } }, "(in reply to \"(picture; its content isn't passed on)\") like here"],
+    ["a Reply to a long note", reply("NOTE", "x".repeat(400), "this one"), `(in reply to "${"x".repeat(200)}…") this one`],
+  ]
+  test.each(written)("%s is for the AI", (_name, content, text) => {
+    const f = device(undefined, notes)
+    f.take(note(content, { id: "NOTE-1" }))
+    expect(f.kept()).toEqual([{ ...own, eventId: "NOTE-1", text }])
+  })
+
+  test("a long one still fits, a Reply without the start of the earlier note and a forwarded one still marked", () => {
+    const f = device(undefined, notes)
+    f.take(note(reply("NOTE", "x".repeat(400), "y".repeat(40_000)), { id: "REPLY" }), note({ extendedTextMessage: { text: "z".repeat(40_000), contextInfo: { isForwarded: true } } }, { id: "FORWARDED" }))
+    expect(f.kept().map(({ text }) => text.slice(0, 15))).toEqual(["y".repeat(15), "(forwarded) zzz"])
+    for (const { text } of f.kept()) expect(text.length).toBeLessThanOrEqual(32_000)
+  })
+
+  test("a Reply to an AI message goes on with it, by its id or by its mark", () => {
+    const f = device(undefined, notes)
+    sent("A1", { chat: notesJid, asks: false })
+    f.take(note(reply("A1", "no mark", "and the other one"), { id: "R1" }), note(reply("LOST", "[AI] the clock has it", "!oc thanks"), { id: "R2" }), note(reply("A1", "no mark", "!oc"), { id: "R3" }))
+    expect(f.kept()).toEqual([
+      { ...own, eventId: "R1", text: "and the other one", replyToEventId: "A1" }, { ...own, eventId: "R2", text: "thanks", replyToEventId: "LOST" },
+      { ...own, eventId: "R3", text: "!oc", replyToEventId: "A1" },
+    ])
+  })
+
+  test("the AI's own messages are never notes: by their id, and by their mark once the id is forgotten", () => {
+    const f = device(undefined, notes)
+    sent("A1", { chat: notesJid, asks: false })
+    f.take(note(said("without the mark"), { id: "A1" }), note(said("[AI] from a lost state file")))
+    expect(f.kept()).toEqual([])
+  })
+
+  const dropped: [string, WAMessage][] = [
+    ["a reaction", note({ reactionMessage: { key: { id: "NOTE" }, text: "👍" } })],
+    ["a deletion", note({ protocolMessage: { type: proto.Message.ProtocolMessage.Type.REVOKE, key: { id: "X" } } })],
+    ["a vote", note({ pollUpdateMessage: {} })],
+    ["an album, whose pictures come one by one", note({ albumMessage: { expectedImageCount: 2 } })],
+    ["the other person, should they be in it", note(said("!oc hello"), { from: ben })],
+    ["a stranger", note(said("!oc hello"), { from: cleo })],
+    ["a note of a day ago", note(said("old"), { at: start - DAY_MS })],
+  ]
+  test.each(dropped)("%s is none", (_name, input) => {
+    const f = device(undefined, notes)
+    f.take(input)
+    expect([f.kept(), f.statuses]).toEqual([[], []])
+  })
+
+  test("stands beside the other group and changes nothing there", () => {
+    const f = device(account, notes)
+    f.take(inGroup(said("a note"), { from: anna }), inGroup(said("!oc hello"), { from: anna, id: "COMMAND" }), note(said("a note"), { id: "NOTE-1" }), message(said("private")))
+    expect(f.kept()).toEqual([{ ...own, roomId: groupJid, eventId: "COMMAND", text: "hello" }, { ...own, eventId: "NOTE-1", text: "a note" }])
+  })
+
+  test("a device without one reads nothing there", () => {
+    const f = device(account)
+    f.take(note(said("!oc hello")))
+    expect(f.kept()).toEqual([])
   })
 })
 

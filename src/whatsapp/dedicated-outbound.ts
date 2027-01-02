@@ -2,6 +2,7 @@ import { isRecord } from "../otp/guards"
 import { RelayError } from "../relay/client"
 import type { RelayClient } from "../relay/client"
 import type { NackRequest } from "../relay/types"
+import { groupOf } from "./dedicated-config"
 import type { DedicatedConfig } from "./dedicated-config"
 import type { Provider, SendOutcome } from "./dedicated-provider"
 import { AI_MESSAGE_BODY_LIMIT, oneAiMessage, providerMessageId } from "./dedicated-scope"
@@ -55,7 +56,7 @@ function outboxId(value: unknown): value is string {
 /** Sends what the relay offers, each item once, for as long as one connection to WhatsApp lasts. */
 export class DedicatedOutbound {
   constructor(
-    private readonly config: Pick<DedicatedConfig, "personJid" | "group">,
+    private readonly config: Pick<DedicatedConfig, "personJid" | "group" | "notes">,
     private readonly connection: { readonly provider: Pick<Provider, "send">; readonly signal: AbortSignal },
     private readonly dependencies: {
       readonly store: DeviceStore
@@ -71,12 +72,12 @@ export class DedicatedOutbound {
 
   private read(value: Record<string, unknown>, id: string): Item | undefined {
     const { roomId, threadRootId, replyToEventId, text, kind, session, asks } = value
-    const { personJid, group } = this.config
-    if ((kind !== "reply" && kind !== "notice" && kind !== "message") || (roomId !== personJid && (!group || roomId !== group.jid)) ||
+    const group = typeof roomId === "string" ? groupOf(this.config, roomId) : undefined
+    if ((kind !== "reply" && kind !== "notice" && kind !== "message") || typeof roomId !== "string" || (roomId !== this.config.personJid && !group) ||
         threadRootId !== "" || (replyToEventId !== "" && !providerMessageId(replyToEventId)) || typeof session !== "string" ||
         (asks !== undefined && asks !== true) || typeof text !== "string") return
     // A group its owner is alone in is for what they ask there. A message of ours would make no phone ring.
-    if (kind === "message" && roomId === group?.jid && group.reads === "account") return
+    if (kind === "message" && group?.reads === "account") return
     const message = oneAiMessage(text)
     if (message) return { outboxId: id, chat: roomId, replyTo: replyToEventId, text: message, kind, session, asks: asks === true }
   }

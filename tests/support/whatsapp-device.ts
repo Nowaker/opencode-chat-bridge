@@ -6,6 +6,7 @@ export const anna = { jid: "15550001111@s.whatsapp.net", lid: "19991110000@lid" 
 export const ben = { jid: "15550002222@s.whatsapp.net", lid: "19992220000@lid" }
 export const cleo = { jid: "15550003333@s.whatsapp.net", lid: "19993330000@lid" }
 export const groupJid = "12000000001@g.us"
+export const notesJid = "12000000002@g.us"
 
 export function deviceConfig(directory: string, more: Partial<DedicatedConfig> = {}): DedicatedConfig {
   return {

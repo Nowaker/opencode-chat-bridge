@@ -9,7 +9,7 @@ import type { DeviceGroup } from "../../src/whatsapp/dedicated-config"
 import { runDedicatedConnection } from "../../src/whatsapp/dedicated-connection"
 import { dedicatedProvider } from "../../src/whatsapp/dedicated-provider"
 import type { OpenWire, Outgoing } from "../../src/whatsapp/dedicated-provider"
-import { anna, ben, cleo, groupJid, noMessages } from "../support/whatsapp-device"
+import { anna, ben, cleo, groupJid, noMessages, notesJid } from "../support/whatsapp-device"
 
 const version: WAVersion = [2, 3000, 1]
 const both: GroupMetadata = { id: groupJid, owner: undefined, subject: "Synthetic", size: 2, participants: [
@@ -36,6 +36,7 @@ function fakeWire(group: DeviceGroup = { jid: groupJid, reads: "person" }) {
     saveCreds: async () => {},
   }
   let metadata = both
+  let notes: GroupMetadata = { id: notesJid, owner: undefined, subject: "Synthetic notes", size: 1, participants: [{ id: anna.lid, phoneNumber: anna.jid }] }
   let lid: string | undefined = ben.lid
   let answer = (id: string, to: string): BinaryNode | undefined => ({ tag: "ack", attrs: { id, class: "message", from: to } })
   const hooks = { lookUp: (): void => {}, encrypt: (): void => {}, write: (): void => {}, written: async (_id: string): Promise<void> => {} }
@@ -56,6 +57,7 @@ function fakeWire(group: DeviceGroup = { jid: groupJid, reads: "person" }) {
     async groupFetchAllParticipating() { throw new Error("unexpected group list") },
     async sendPresenceUpdate() { throw new Error("unexpected presence") },
     async groupMetadata(jid) {
+      if (jid === notesJid) return notes
       if (jid !== groupJid) throw new Error("unexpected metadata lookup")
       return metadata
     },
@@ -89,10 +91,10 @@ function fakeWire(group: DeviceGroup = { jid: groupJid, reads: "person" }) {
       return { key: { id, remoteJid: jid } }
     },
   })
-  const provider = dedicatedProvider({ ownerJid: anna.jid, chats: { personJid: ben.jid, personLid: ben.lid, group } }, auth, (options) => openWire(socketOptions = options))(version)
+  const provider = dedicatedProvider({ ownerJid: anna.jid, chats: { personJid: ben.jid, personLid: ben.lid, group, notes: { jid: notesJid } } }, auth, (options) => openWire(socketOptions = options))(version)
   return {
     ev, ws, provider, writes, quotes, commits, stored, hooks, failWrites() { writable = false }, options: () => socketOptions,
-    setMembers(value: GroupMetadata) { metadata = value }, setLid(value: string | undefined) { lid = value },
+    setMembers(value: GroupMetadata) { metadata = value }, addToNotes(...participants: GroupMetadata["participants"]) { notes = { ...notes, size: notes.participants.length + participants.length, participants: [...notes.participants, ...participants] } }, setLid(value: string | undefined) { lid = value },
     answerWith(rule: typeof answer) { answer = rule },
     send(chat: string = ben.jid, more: Partial<Outgoing> = {}, signal = never) {
       return provider.send({ chat, text: "[AI] hello", quoted: undefined, commit: (id) => { commits.push(id) }, ...more }, signal)
@@ -148,6 +150,15 @@ test("a group its owner is alone in takes nobody else, and one account listed tw
   expect(await fake.send(groupJid)).toMatchObject({ kind: "unavailable" })
   fake.setMembers({ ...both, participants: [{ id: anna.jid }, { id: anna.lid }] })
   expect(await fake.send(groupJid)).toEqual({ kind: "confirmed" })
+})
+
+test("an answer goes to the notes group while its owner is alone in it", async () => {
+  const fake = fakeWire()
+  expect(await fake.send(notesJid)).toEqual({ kind: "confirmed" })
+  expect(fake.writes).toMatchObject([{ jid: notesJid, members: [anna.lid] }])
+  fake.addToNotes({ id: ben.lid, phoneNumber: ben.jid })
+  expect(await fake.send(notesJid)).toMatchObject({ kind: "unavailable" })
+  expect(fake.writes).toHaveLength(1)
 })
 
 test("an answer under either of the person's ids counts, and so does a phone's receipt", async () => {
@@ -243,10 +254,10 @@ test("a phone that asks again while Baileys is still busy sending gets the messa
   expect(fake.commits).toHaveLength(1)
 })
 
-test("announces the version it was given, and lets only the person's chat and the group be decrypted", () => {
+test("announces the version it was given, and lets only the person's chat and the two groups be decrypted", () => {
   const options = fakeWire().options()
   expect(options?.version).toEqual(version)
-  expect([groupJid, ben.jid, ben.lid, ben.lid.replace("@", ":3@")].map((jid) => options?.shouldIgnoreJid?.(jid))).toEqual([false, false, false, false])
+  expect([groupJid, notesJid, ben.jid, ben.lid, ben.lid.replace("@", ":3@")].map((jid) => options?.shouldIgnoreJid?.(jid))).toEqual([false, false, false, false, false])
   expect(["12000000003@g.us", cleo.jid, cleo.lid, anna.jid, anna.lid, "status@broadcast"].map((jid) => options?.shouldIgnoreJid?.(jid))).toEqual([true, true, true, true, true, true])
 })
 

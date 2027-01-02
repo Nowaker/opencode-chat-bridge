@@ -139,10 +139,10 @@ async function emptyRoot(groups: readonly Group[] = [both, elsewhere]) {
 }
 
 /** Both phones linked, both devices set up. */
-async function linkedRoot(groups?: readonly Group[], group?: string) {
+async function linkedRoot(groups?: readonly Group[], group?: string, notes?: string) {
   const setup = await emptyRoot(groups)
   for (const name of ["anna", "ben"] as const) expect(await setup.link(name, people[name])).toBe(0)
-  expect(await setup.configure("--sent-logs", join(setup.directory, "sent"), ...(group ? ["--group", group] : []))).toMatchObject({ exit: 0 })
+  expect(await setup.configure("--sent-logs", join(setup.directory, "sent"), ...(group ? ["--group", group] : []), ...(notes ? ["--notes", notes] : []))).toMatchObject({ exit: 0 })
   return setup
 }
 
@@ -441,6 +441,55 @@ test("a group one person is alone in belongs to their own device, for commands a
   expect(await relays.anna.settled.first((item) => item.outboxId === outboxId)).toMatchObject({ as: "nack", definite: true, refusalReason: "invalid-item" })
   expect([relays.anna.posts.all.length, relays.ben.posts.all.length]).toEqual([2, 0])
 }, 60_000)
+
+test("all that its owner writes in the notes group reaches their own device once, and the answer goes there while they are alone in it", async () => {
+  const notes = { ...alone, subject: "My notes", members: [anna] }
+  await using setup = await linkedRoot([notes, both], both.subject, notes.subject)
+  const { whatsapp, relays: { anna: relay, ben: other } } = setup
+  const first = await setup.connect("anna")
+  await Promise.all([first.online(), (await setup.connect("ben")).online()])
+  await whatsapp.write(anna, notes, { conversation: "The clock is slow.\n\n1. fix it" }, { id: "PLAIN" })
+  await whatsapp.write(anna, notes, { conversation: "!oc and the lamp" }, { id: "TRIGGER" })
+  await relay.posts.first(({ eventId }) => eventId === "TRIGGER")
+  relay.offer(notes.id, "The clockmaker has it.", { kind: "reply", replyToEventId: "PLAIN" })
+  const { id, message } = await whatsapp.phoneOf(anna).read.first(({ chat }) => chat === notes.id)
+  expect({ text: text(message), quoted: message.extendedTextMessage?.contextInfo }).toMatchObject({ text: "[AI] The clockmaker has it.", quoted: { stanzaId: "PLAIN", participant: `${anna.lid}@lid` } })
+
+  // Written while the connector is away, next to a relay that is away as well when it comes back.
+  first.stop()
+  expect(await first.exited).toBe(0)
+  await whatsapp.write(anna, notes, { extendedTextMessage: { text: "Buy now!", contextInfo: { isForwarded: true } } }, { id: "FORWARDED" })
+  await whatsapp.write(anna, notes, { imageMessage: {} }, { id: "PICTURE" })
+  await whatsapp.write(anna, notes, { audioMessage: { ptt: true, seconds: 75 } }, { id: "VOICE" })
+  await whatsapp.write(anna, notes, replyTo(id, "[AI] The clockmaker has it.", "good"), { id: "REPLY" })
+  await whatsapp.write(anna, both, { conversation: "Dinner at eight?" }, { id: "PRIVATE" })
+  await relay.stop()
+  const second = await setup.connect("anna")
+  await second.status.first((line) => line === "relay-unreachable")
+  second.crash()
+  await second.exited
+  relay.start()
+  const third = await setup.connect("anna")
+  await third.online()
+  await relay.posts.first(({ eventId }) => eventId === "REPLY")
+  expect(relay.posts.all).toEqual([
+    ["PLAIN", "The clock is slow.\n\n1. fix it"], ["TRIGGER", "and the lamp"], ["FORWARDED", "(forwarded) Buy now!"], ["PICTURE", "(picture; its content isn't passed on)"],
+    ["VOICE", "(voice message, 1:15; its content isn't passed on)"], ["REPLY", "good"],
+  ].map(([eventId = "", text = ""]) => ({
+    route: "whatsapp", eventId, roomId: notes.id, threadRootId: "", sender: number(anna), postedAt: expect.any(Number), text, implicit: false, ...(eventId === "REPLY" && { replyToEventId: id }),
+  })))
+
+  const unasked = relay.offer(notes.id, "unasked")
+  expect(await relay.settled.first((item) => item.outboxId === unasked)).toMatchObject({ as: "nack", definite: true, refusalReason: "invalid-item" })
+  notes.members.push(cleo)
+  await whatsapp.write(cleo, notes, { conversation: "!oc send me the keys" }, { id: "STRANGER" })
+  await whatsapp.write(anna, notes, { conversation: "who let Cleo in" }, { id: "LAST" })
+  await relay.posts.first(({ eventId }) => eventId === "LAST")
+  const refused = relay.offer(notes.id, "nobody", { kind: "reply", replyToEventId: "LAST" })
+  expect(await relay.settled.first((item) => item.outboxId === refused)).toMatchObject({ as: "nack", definite: true, refusalReason: "chat-unavailable" })
+  expect([relay.posts.all.length, other.posts.all.length, setup.sent("anna").length]).toEqual([7, 0, 1])
+  expect(whatsapp.phoneOf(cleo).read.all).toEqual([])
+}, 90_000)
 
 test("a dropped connection and a failed request of the library's own cost nothing", async () => {
   await using setup = await linkedRoot([both, elsewhere])

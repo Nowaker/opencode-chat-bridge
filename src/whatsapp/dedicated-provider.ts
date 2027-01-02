@@ -1,7 +1,7 @@
 import makeWASocket, { DEFAULT_CONNECTION_CONFIG, fetchLatestWaWebVersion, generateMessageIDV2, USyncQuery, USyncUser } from "baileys"
 import type { AuthenticationCreds, AuthenticationState, BaileysEventEmitter, BinaryNode, CacheStore, Contact, GroupMetadata, proto, SocketConfig, WAMessage, WAMessageKey, WAVersion } from "baileys"
 import { isRecord } from "../otp/guards"
-import { canonicalAccountJid, DedicatedRefusal } from "./dedicated-config"
+import { canonicalAccountJid, DedicatedRefusal, groupOf } from "./dedicated-config"
 import { bindOwner, groupMembers, holdsExactly, personAliases } from "./dedicated-scope"
 import type { Aliases, DeviceChats } from "./dedicated-scope"
 import type { Quoted } from "./dedicated-store"
@@ -154,9 +154,10 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
         if (canonicalAccountJid(lid) !== chats.personLid) return { kind: "unavailable", reason: "the person's number belongs to another account now" }
         return { jid: chats.personJid, is: (jid) => person.has(canonicalAccountJid(jid) ?? ""), readers: new Set([...owner, ...person]) }
       }
-      if (!chats.group || chat !== chats.group.jid) return { kind: "not-sent" }
+      const group = groupOf(chats, chat)
+      if (!group) return { kind: "not-sent" }
       const metadata = await socket.groupMetadata(chat)
-      const members = groupMembers(chats.group, owner, person)
+      const members = groupMembers(group, owner, person)
       if (metadata.id !== chat || !holdsExactly(metadata, members)) return { kind: "unavailable", reason: "the group does not hold exactly the expected members" }
       return { jid: chat, is: (jid) => jid === chat, readers: new Set(members.flatMap((account) => [...account])), metadata }
     }
@@ -231,7 +232,7 @@ export function dedicatedProvider(config: ProviderScope, auth: Auth, openWire: O
       // What is ignored is refused unread. That includes the group keys it may bring, which the sender repeats when asked.
       shouldIgnoreJid: (jid) => {
         const { chats } = config
-        return !chats || (jid !== chats.group?.jid && !personAliases(chats).has(canonicalAccountJid(jid) ?? ""))
+        return !chats || (!groupOf(chats, jid) && !personAliases(chats).has(canonicalAccountJid(jid) ?? ""))
       },
       // Baileys asks the hook above about a group, not about who wrote in it. What anybody else writes there is taken for
       // empty instead of being decrypted. Failing would make Baileys ask that person's phone for it again.

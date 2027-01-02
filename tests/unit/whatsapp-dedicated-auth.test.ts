@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { BufferJSON, initAuthCreds, proto } from "baileys"
 import { loadDedicatedAuth, lockDedicatedAuth } from "../../src/whatsapp/dedicated-auth"
 import { DedicatedRefusal, loadDedicatedConfig, parseConfig } from "../../src/whatsapp/dedicated-config"
-import { anna, ben, deviceConfig, groupJid } from "../support/whatsapp-device"
+import { anna, ben, deviceConfig, groupJid, notesJid } from "../support/whatsapp-device"
 
 function runtime() {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "whatsapp-dedicated-auth-"))
@@ -37,6 +37,10 @@ test.each([
   ["a device's own id", { personJid: "15550002222:3@s.whatsapp.net" }],
   ["a person as the group", { group: { jid: ben.jid, reads: "person" } }],
   ["a group without a reader", { group: { jid: groupJid } }],
+  ["a person as the notes group", { notes: { jid: ben.jid } }],
+  ["a notes group somebody else is to read", { notes: { jid: notesJid, reads: "person" } }],
+  ["one group for both", { group: { jid: groupJid, reads: "account" }, notes: { jid: groupJid } }],
+  ["messages to the notes group", { messagesTo: "group", notes: { jid: notesJid } }],
   ["messages to a group there is none of", { messagesTo: "group" }],
   ["messages to a group its owner is alone in", { messagesTo: "group", group: { jid: groupJid, reads: "account" } }],
   ["the log inside the login", { sentLog: "/private/anna/whatsapp-linked-auth/anna.jsonl" }],
@@ -47,8 +51,9 @@ test.each([
   expect(() => parseConfig({ ...device, ...change })).toThrow("config")
 })
 
-test("the device file takes both kinds of group", () => {
-  for (const more of [{ messagesTo: "group", group: { jid: groupJid, reads: "person" } }, { group: { jid: groupJid, reads: "account" } }] as const) {
+test("the device file takes both kinds of group, and a notes group with or without one", () => {
+  const notes = { jid: notesJid }
+  for (const more of [{ messagesTo: "group", group: { jid: groupJid, reads: "person" } }, { group: { jid: groupJid, reads: "account" } }, { notes }, { messagesTo: "group", group: { jid: groupJid, reads: "person" }, notes }] as const) {
     expect(parseConfig({ ...device, ...more })).toEqual({ ...device, ...more })
   }
 })

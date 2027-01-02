@@ -69,7 +69,7 @@ function linkedDevices(groups: { readonly anna?: GroupMetadata[]; readonly ben?:
   const file = (name: string): string => join(root, name, "device.json")
   return {
     root, file, connections: () => connections, ignores: (jid: string) => ignores?.(jid),
-    configure: (subject?: string, messagesTo: "private" | "group" = "private") => configureDevices(root, { group: subject, messagesTo, sentLogs: "/srv/sent", openWire, newest: async () => [2, 3000, 1] }),
+    configure: (subject?: string, messagesTo: "private" | "group" = "private", notes?: string) => configureDevices(root, { group: subject, notes, messagesTo, sentLogs: "/srv/sent", openWire, newest: async () => [2, 3000, 1] }),
     /** Nothing written, no connection or lock left behind. */
     untouched(): boolean {
       for (const name of ["anna", "ben"]) lockDedicatedAuth(join(root, name, "whatsapp-linked-auth"))[Symbol.dispose]()
@@ -111,6 +111,31 @@ test("messages nobody asked for can go to a group, if both people are in it", as
   expect(f.untouched()).toBe(true)
   await f.configure("Notes", "group")
   for (const name of ["anna", "ben"]) expect(loadDedicatedConfig(f.file(name)).messagesTo).toBe("group")
+})
+
+test("a notes group goes to the device of the one person in it, beside the other group, after one look at each account", async () => {
+  using f = linkedDevices({ anna: [both, own], ben: [both] })
+  expect((await f.configure("Notes", "group", "Vibeterm AI")).slice(0, 2)).toEqual(['Group "Notes": anna and ben.', 'Notes group "Vibeterm AI": anna alone. All that anna writes there goes to the AI.'])
+  expect(f.connections()).toBe(2)
+  const [annas, bens] = [loadDedicatedConfig(f.file("anna")), loadDedicatedConfig(f.file("ben"))]
+  expect(annas).toMatchObject({ group: { jid: both.id, reads: "person" }, notes: { jid: own.id } })
+  expect(bens).toMatchObject({ group: { jid: both.id, reads: "person" } })
+  expect(bens.notes).toBeUndefined()
+  await f.configure("Notes")
+  expect(loadDedicatedConfig(f.file("anna")).notes).toBeUndefined()
+})
+
+test.each([
+  ["both people are in", { anna: [both], ben: [both] }, undefined, '"Notes" holds both "anna" and "ben". The notes group must hold one of them alone.'],
+  ["a stranger is in", { anna: [group(1, "Notes", [member(anna), member(cleo)])] }, undefined, '"Notes" holds somebody else (2 members). The notes group must hold one of the two people alone.'],
+  ["is a community", { anna: [{ ...own, subject: "Notes", isCommunity: true }] }, undefined, "The notes group must hold one of the two people alone."],
+  ["is not there", {}, undefined, 'Neither "anna" nor "ben" is in a group named "Notes".'],
+  ["each of them has", { anna: [group(3, "Notes", [member(anna)])], ben: [group(4, "Notes", [member(ben)])] }, undefined, "each in a group of their own"],
+  ["is the other group too", { anna: [group(3, "Notes", [member(anna)])] }, "Notes", '"Notes" can be the group or the notes group, not both.'],
+] as const)("refuses a notes group that %s and writes nothing", async (_name, groups, subject, reason) => {
+  using f = linkedDevices(groups as Parameters<typeof linkedDevices>[0])
+  await expect(f.configure(subject, "private", "Notes")).rejects.toThrow(reason)
+  expect(f.untouched()).toBe(true)
 })
 
 test("a member listed by number and by LID is one person", async () => {
